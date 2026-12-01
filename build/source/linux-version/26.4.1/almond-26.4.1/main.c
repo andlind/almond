@@ -1272,12 +1272,12 @@ static int compress_log(const char* src_filename, const char* dest_filename) {
 	return 0;
 }
 
-void run_plugin(PluginItem *item) {
+static void run_plugin_check(PluginItem *item, bool allow_heal) {
 	if (!item) return;
 
     	/* 1) Save old return code and start timers */
     	int    prevRet = item->output.retCode;
-        heal_record_state(item);
+        bool had_previous_state = item->statusInitialized;
     	clock_t start  = clock();
     	time_t  now    = time(NULL);
 
@@ -1310,15 +1310,7 @@ void run_plugin(PluginItem *item) {
         	int rc = tracked_pclose(&tp);
         	remove_plugin_pid(tp.pid);
 
-        	/* 4) Map shell exit codes to our retCode */
-        	if (rc == 126)           
-			item->output.retCode = 0;
-        	else if (rc == 256)           
-			item->output.retCode = 1;
-        	else if (rc == 512)           
-			item->output.retCode = 2;
-        	else                          
-			item->output.retCode = rc;
+        item->output.retCode = rc;
 
         	/* 5) Safely replace retString, capped at pluginoutput_size */
         	free(item->output.retString);
@@ -1450,11 +1442,22 @@ void run_plugin(PluginItem *item) {
         if (enableKafkaExport) {
                 writeToKafkaTopic(item->id, 0);
         }
-	if (try_to_heal) {
-		if (heal_maybe_run(item, prevRet)) {
-			run_plugin(item);
-		}
-	}
+        heal_check_result(item, prevRet, had_previous_state, allow_heal);
+}
+
+void run_plugin(PluginItem *item)
+{
+    run_plugin_check(item, true);
+}
+
+static void refresh_plugins_for_heal(void)
+{
+    pthread_mutex_lock(&mtx);
+    heal_set_reload_in_progress(true);
+    heal_invalidate_checks();
+    update_plugins();
+    heal_set_reload_in_progress(false);
+    pthread_mutex_unlock(&mtx);
 }
 
 void execute_all_plugins(void) {
@@ -7604,7 +7607,7 @@ int redeclarePluginDeclarations(int mode, int count) {
 	}
 	else
 		writeLog("Plugin conf file seems in good state. Will try to reload it now.", 0, 0);
-	update_plugins();
+	refresh_plugins_for_heal();
 	flushLog();
 
 	return 0;
@@ -7627,6 +7630,7 @@ int hardReloadPlugins(int cnt) {
 
 	/* Serialize teardown with plugin workers, which hold mtx while using a PluginItem. */
 	pthread_mutex_lock(&mtx);
+	heal_invalidate_checks();
 	free_all_plugins();
 
 	/* load_plugins() is the sole owner of plugin construction. */
@@ -8112,10 +8116,42 @@ void apiReloadConfigSoft() {
         else {
                 //updatePluginDeclarations();
 		writeLog("Running update_plugins due to API call", 0, 0);
-		update_plugins();
+		refresh_plugins_for_heal();
                 constructSocketMessage("softreloadplugins", "success");
 		writeLog("Plugin declarations reloaded from API call", 1, 0);
         }
+}
+
+static void run_heal_rechecks(void)
+{
+    for (unsigned int i = 0; i < 16 && !is_stopping; ++i) {
+        if (pthread_mutex_trylock(&mtx) != 0)
+            return;
+        int id;
+        char *name;
+        if (!heal_take_recheck(&id, &name)) {
+            pthread_mutex_unlock(&mtx);
+            return;
+        }
+
+        PluginItem *item = g_plugins && id >= 0 && id < g_plugin_count
+            ? g_plugins[id] : NULL;
+        if (item && item->active && item->name && strcmp(item->name, name) == 0) {
+            run_plugin_check(item, false);
+            if (timeScheduler) {
+                for (int j = 0; scheduler && j < decCount; ++j) {
+                    if (scheduler[j].id == id) {
+                        scheduler[j].timestamp = item->nextRun;
+                        break;
+                    }
+                }
+                rescheduleChecks();
+                ++tspr;
+            }
+        }
+        free(name);
+        pthread_mutex_unlock(&mtx);
+    }
 }
 
 void scheduleChecks(){
@@ -8146,6 +8182,8 @@ void scheduleChecks(){
 		}
 		if (is_stopping) break;
 		checkApiCmds();
+		if (is_stopping) break;
+                run_heal_rechecks();
 		if (is_stopping) break;
 		if (!external_scheduler) {
 			runPluginThreads(decCount);
@@ -8193,7 +8231,7 @@ void scheduleChecks(){
 			writeLog("Detected change of plugins file.", 0, 0);
 			flushLog();
 			//updatePluginDeclarations();
-                        update_plugins();
+                        refresh_plugins_for_heal();
                         printf("Plugins updated. Total live plugins: %d\n", g_plugin_count);
 		}
 		// Time to execute gardener?
@@ -8411,7 +8449,6 @@ int loadConfiguration() {
 	int retVal = getConfigurationValues();
         if (retVal == 0) {
                 logInfo("Configuration read ok.", 0, 1);
-		heal_reload_config();
 		if (useKafkaConfigFile) {
 			if (kafkaConfigFile != NULL) {
 				if (fileExists(kafkaConfigFile) == 0) {
@@ -8443,8 +8480,9 @@ int loadConfiguration() {
 			heal_set_reload_in_progress(false);
                 return 1;
         }
+        int heal_result = heal_reload_config();
 	heal_set_reload_in_progress(false);
-	return 0;
+        return heal_result == 0 ? 0 : 2;
 }
 
 void initLoggerThread() {
@@ -8571,7 +8609,10 @@ static int init_system(void) {
 	install_signals();
         initialLogging();
         int configResult = loadConfiguration();
-        if (configResult != 0) {
+        if (configResult == 2) {
+                logInfo("Starting monitoring with no valid heal.conf.", 1, 1);
+        }
+        else if (configResult != 0) {
                 logError("Failed to load configuration", 1, 1);
                 return 1;
         }
@@ -8700,6 +8741,7 @@ static void shutdown_system(void) {
                         writeLog("Normal program termination.", 0, 0);
                         break;
         }
+        heal_free();
         sig_exit_app();
 	alert_config_free(&alert_config);
 	if (threadIds) {
