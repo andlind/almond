@@ -37,7 +37,7 @@ struct Options {
     double uptime_warning = 300;
     double fd_critical = 800;
     int grace_seconds = 60;
-    int max_age_seconds = 150;
+    int max_age_seconds = 600;
 };
 
 struct Startup {
