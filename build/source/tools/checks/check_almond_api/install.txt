@@ -1,0 +1,2 @@
+g++ -std=c++17 -O2 -Wall -Wextra check_almond_api.cpp -lcurl -o check_almond_api
+install -m 755 check_almond_api /opt/almond/plugins/
