@@ -30,6 +30,10 @@ namespace {
 
 enum Status { Ok = 0, Warning = 1, Critical = 2, Unknown = 3 };
 
+// Allow for longer scheduler intervals and the first run's startup delay.
+constexpr int default_max_age_seconds = 600;
+constexpr long request_timeout_ms = 10000;
+
 struct Options {
     std::string host = "localhost";
     std::string log = "/var/log/almond/almond.log";
@@ -37,7 +41,7 @@ struct Options {
     double uptime_warning = 300;
     double fd_critical = 800;
     int grace_seconds = 60;
-    int max_age_seconds = 600;
+    int max_age_seconds = default_max_age_seconds;
 };
 
 struct Startup {
@@ -48,7 +52,7 @@ struct Startup {
 struct Result {
     int status = Unknown;
     std::string message;
-    bool connection_failed = false;
+    CURLcode curl_error = CURLE_OK;
 };
 
 struct Sample {
@@ -62,7 +66,8 @@ void help(const char *name)
     std::cout << "Usage: " << name
               << " [-H host] [-P port] [-w uptime_warning] [-c fd_critical]\n"
                  "       [-l log_file] [-g startup_grace_seconds] [-a max_sample_age_seconds]\n"
-                 "Defaults: localhost:9099, 300s, 800 FDs, /var/log/almond/almond.log, 60s, 150s.\n";
+                 "Defaults: localhost:9099, 300s, 800 FDs, /var/log/almond/almond.log, 60s, "
+              << default_max_age_seconds << "s.\n";
 }
 
 double number(const char *text)
@@ -220,6 +225,7 @@ Result parse_metrics(const std::string &payload, const Options &options)
 
 Result probe(const Options &options, long timeout_ms)
 {
+    char error_detail[CURL_ERROR_SIZE] = {};
     const std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> http(curl_easy_init(), curl_easy_cleanup);
     if (!http)
         return {Unknown, "UNKNOWN - Cannot initialize the HTTP request"};
@@ -240,12 +246,12 @@ Result probe(const Options &options, long timeout_ms)
     curl_easy_setopt(http.get(), CURLOPT_WRITEDATA, &payload);
     curl_easy_setopt(http.get(), CURLOPT_TIMEOUT_MS, timeout_ms);
     curl_easy_setopt(http.get(), CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(http.get(), CURLOPT_ERRORBUFFER, error_detail);
     const auto error = curl_easy_perform(http.get());
     if (error != CURLE_OK) {
-        const bool connection_failed = error == CURLE_COULDNT_CONNECT ||
-            error == CURLE_OPERATION_TIMEDOUT || error == CURLE_RECV_ERROR || error == CURLE_GOT_NOTHING;
-        return {Critical, std::string("CRITICAL - API request failed: ") + curl_easy_strerror(error),
-                connection_failed};
+        const char *detail = error == CURLE_OPERATION_TIMEDOUT && error_detail[0]
+                           ? error_detail : curl_easy_strerror(error);
+        return {Critical, std::string("CRITICAL - API request failed: ") + detail, error};
     }
 
     long code = 0;
@@ -342,15 +348,24 @@ void sample_in_background(const Options &options, const std::string &path,
     if (curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK) {
         using Clock = std::chrono::steady_clock;
         const auto deadline = Clock::now() + std::chrono::seconds(remaining);
+        bool retry_timeout = remaining == 0;
         for (;;) {
-            long timeout = 10000;
+            long timeout = request_timeout_ms;
             if (remaining) {
                 const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now());
                 if (left.count() < timeout)
                     timeout = left.count() > 0 ? static_cast<long>(left.count()) : 100;
             }
             result = probe(options, timeout);
-            if (!remaining || !result.connection_failed || Clock::now() >= deadline)
+            if (retry_timeout && result.curl_error == CURLE_OPERATION_TIMEDOUT) {
+                retry_timeout = false;
+                sleep(1);
+                continue;
+            }
+            const auto error = result.curl_error;
+            const bool connection_failed = error == CURLE_COULDNT_CONNECT ||
+                error == CURLE_OPERATION_TIMEDOUT || error == CURLE_RECV_ERROR || error == CURLE_GOT_NOTHING;
+            if (!remaining || !connection_failed || Clock::now() >= deadline)
                 break;
             sleep(1);
         }
