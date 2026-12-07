@@ -38,7 +38,7 @@ Almond scheduler and Howru API, compatible with Nagios plugins
 %setup -q
 
 %build
-%configure %{?with_avro:--enable-avro} \
+%configure --disable-kafka --disable-avro \
     --prefix=/opt/almond \
     --bindir=/opt/almond \
     --sysconfdir=%{_sysconfdir}
