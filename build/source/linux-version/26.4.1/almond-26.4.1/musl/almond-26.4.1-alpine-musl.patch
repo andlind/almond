@@ -1,0 +1,129 @@
+--- a/configure.ac
++++ b/configure.ac
+@@ -126,14 +126,34 @@
+ # Checks for header files.
+ AC_HEADER_DIRENT
+ AC_HEADER_SYS_WAIT
+-AC_CHECK_HEADERS([arpa/inet.h sys/socket.h sys/types.h sys/stat.h math.h signal.h pthread.h time.h netdb.h unistd.h ctype.h string.h errno.h dirent.h stdlib.h stdio.h jwt.h curl/curl.h json-c/json.h openssl/ssl.h openssl/x509.h])
++AC_CHECK_HEADERS([arpa/inet.h sys/socket.h sys/types.h sys/stat.h math.h signal.h pthread.h time.h netdb.h unistd.h ctype.h string.h errno.h dirent.h stdlib.h stdio.h curl/curl.h json-c/json.h openssl/ssl.h openssl/x509.h])
+ 
+-# Check jwt module
+-ALMOND_CHECK_LIB([jwt], [jwt_new], [
+-    JWT_LIBS="-ljwt"
+-], [
+-    AC_MSG_ERROR([libjwt link failed. Install its development files and, for static builds, all static dependencies; see config.log.])
++# Allow a bundled legacy libjwt without selecting a distribution-specific SONAME.
++AC_ARG_VAR([JWT_LIBS], [Dynamic libjwt link flags (default: -ljwt)])
++AS_IF([test -z "$JWT_LIBS"], [JWT_LIBS="-ljwt"])
++AC_CHECK_HEADERS([jwt.h], [], [
++  AC_MSG_ERROR([libjwt headers are missing. Add the bundled include directory to CPPFLAGS.])
+ ])
++almond_saved_LIBS="$LIBS"
++AS_IF([test "x$enable_static" != "xyes"], [LIBS="$JWT_LIBS $LIBS"])
++AC_MSG_CHECKING([for the legacy libjwt decoding API])
++AC_LINK_IFELSE([AC_LANG_PROGRAM([[
++#include <stdlib.h>
++#include <jwt.h>
++]], [[
++  jwt_t *jwt = NULL;
++  if (jwt_decode(&jwt, "", NULL, 0) != 0)
++    return 1;
++  char *claims = jwt_get_grants_json(jwt, NULL);
++  int valid = jwt_get_header(jwt, "alg") && jwt_get_alg(jwt) == JWT_ALG_RS256;
++  free(claims);
++  jwt_free(jwt);
++  return !valid;
++]])], [AC_MSG_RESULT([yes])], [
++  AC_MSG_RESULT([no])
++  AC_MSG_ERROR([Almond requires the legacy libjwt API. Set CPPFLAGS to its bundled headers and JWT_LIBS to its library, or provide it through STATIC_LIBS for a static build. See config.log.])
++])
++LIBS="$almond_saved_LIBS"
+ AC_SUBST(JWT_LIBS)
+ # Checks for typedefs, structures, and compiler characteristics.
+ AC_HEADER_STDBOOL
+@@ -152,6 +172,7 @@
+ AC_FUNC_STAT
+ AC_CHECK_FUNCS([memmove])
+ AC_CHECK_FUNCS([strdup])
++AC_CHECK_FUNCS([mallinfo2 posix_spawn_file_actions_addclosefrom_np])
+ 
+ if test "x$enable_kafka" = "xyes"; then
+   AC_MSG_NOTICE([Kafka support ENABLED])
+--- a/heal.c
++++ b/heal.c
+@@ -1,5 +1,9 @@
+ #define _GNU_SOURCE
+ 
++#ifdef HAVE_CONFIG_H
++#include "config.h"
++#endif
++
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <inttypes.h>
+@@ -386,7 +390,7 @@
+         error = posix_spawn_file_actions_adddup2(&files, write_fd, STDOUT_FILENO);
+         if (!error) error = posix_spawn_file_actions_adddup2(&files, write_fd, STDERR_FILENO);
+     }
+-#if defined(__GLIBC__) && __GLIBC_PREREQ(2, 34)
++#ifdef HAVE_POSIX_SPAWN_FILE_ACTIONS_ADDCLOSEFROM_NP
+     if (!error) error = posix_spawn_file_actions_addclosefrom_np(&files, STDERR_FILENO + 1);
+ #endif
+     if (!error) {
+--- a/main.c
++++ b/main.c
+@@ -19,7 +19,6 @@
+ #include <pthread.h>
+ #include <signal.h>
+ #include <math.h>
+-#include <malloc.h>
+ #include <zlib.h>
+ #include <stddef.h>
+ #include <limits.h>
+--- a/main_s.c
++++ b/main_s.c
+@@ -19,12 +19,10 @@
+ #include <pthread.h>
+ #include <signal.h>
+ #include <math.h>
+-#include <malloc.h>
+ #include <zlib.h>
+ #include <stddef.h>
+ #include <limits.h>
+ #include <fcntl.h>
+-#include <jwt.h>
+ #include <sys/stat.h>
+ #include <sys/types.h>
+ #include <sys/resource.h>
+--- a/prometheus_metrics.c
++++ b/prometheus_metrics.c
+@@ -1,11 +1,17 @@
+ #define _GNU_SOURCE
+ 
++#ifdef HAVE_CONFIG_H
++#include "config.h"
++#endif
++
+ #include "prometheus_metrics.h"
+ 
+ #include <dirent.h>
+ #include <errno.h>
+ #include <locale.h>
++#ifdef HAVE_MALLINFO2
+ #include <malloc.h>
++#endif
+ #include <math.h>
+ #include <stdbool.h>
+ #include <stdint.h>
+@@ -189,9 +195,11 @@
+ 
+ static void add_memory_usage(json_object *status)
+ {
++#ifdef HAVE_MALLINFO2
+     struct mallinfo2 mi = mallinfo2();
+     json_object_object_add(status, "heap_allocated_kb", json_object_new_uint64(mi.uordblks / 1024));
+     json_object_object_add(status, "heap_total_kb", json_object_new_uint64(mi.arena / 1024));
++#endif
+ 
+     struct rlimit stack;
+     if (getrlimit(RLIMIT_STACK, &stack) == 0 && stack.rlim_cur != RLIM_INFINITY)
