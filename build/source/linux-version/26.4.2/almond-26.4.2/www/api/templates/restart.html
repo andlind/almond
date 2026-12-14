@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+	<head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta charset="utf-8">
+		<title>Howru-api restart</title>
+	{% include '_almond_ui.html' %}
+</head>
+	<body>
+{% include '_almond_toolbar.html' %}
+		<p align="center"><img src="{{ user_image }}" alt="User Image"></p>
+		<hr size="1">
+		<p align="center"><b>Please, wait!</b></p>
+		<p align="center">HowRU will restart in about <span id="countdowntimer">23 </span> Seconds</p>
+
+<script type="text/javascript">
+    var timeleft = 22;
+    var downloadTimer = setInterval(function(){
+   	timeleft--;
+    	document.getElementById("countdowntimer").textContent = timeleft;
+	if (timeleft ==  0) {
+            window.location.href = '/almond/admin';  
+	}
+    	if(timeleft <= 0)
+            clearInterval(downloadTimer);
+    },1000);
+</script>
+	</body>
+</html>

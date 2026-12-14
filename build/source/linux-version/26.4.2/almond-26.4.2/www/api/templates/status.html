@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="refresh" content="60"><title>Status · HowRU</title>
+{% include '_almond_ui.html' %}
+</head><body>
+{% include '_almond_toolbar.html' %}
+<main class="container"><div class="ui-page-heading"><div><p class="ui-eyebrow">Monitoring overview</p><h1>{{ server }}</h1><p class="ui-subtitle">A clear view of your checks and their current state.</p></div><span class="ui-pill">Refreshes every 60 seconds</span></div>
+<section class="ui-stats" aria-label="Check summary">
+<article class="ui-stat"><p class="ui-stat-label">OK</p><div class="ui-stat-value status-ok">{{ oks }}</div><p class="ui-stat-note">Checks passing</p></article>
+<article class="ui-stat"><p class="ui-stat-label">Warning</p><div class="ui-stat-value status-warning">{{ warnings }}</div><p class="ui-stat-note">Checks needing attention</p></article>
+<article class="ui-stat"><p class="ui-stat-label">Critical</p><div class="ui-stat-value status-critical">{{ criticals }}</div><p class="ui-stat-note">Checks reporting critical</p></article>
+<article class="ui-stat"><p class="ui-stat-label">Unknown</p><div class="ui-stat-value status-unknown">{{ unknown }}</div><p class="ui-stat-note">Checks with unknown state</p></article>
+</section>
+<section class="ui-panel"><h2>Host status</h2><img src="{{ icon }}" alt="Host status indicator" class="status-icon" style="max-width:64px"><div class="ui-quick-links"><a href="/howru/monitoring/details">View all checks ↗</a><a href="/howru/monitoring/dashboard">Host dashboard ↗</a></div></section>
+<nav class="ui-quick-links" aria-label="Monitoring settings"><a href="/howru/settings/plugins">Plugin settings</a><a href="/howru/settings/scheduler">Scheduler settings</a><a href="/docs">Documentation</a></nav>
+</main><footer class="ui-footer">HowRU · Almond Monitor · <a href="mailto:info@almondmonitor.com">info@almondmonitor.com</a></footer>
+</body></html>

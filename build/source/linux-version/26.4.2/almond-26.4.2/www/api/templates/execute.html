@@ -1,0 +1,30 @@
+{% include 'head.html' %}
+<p align="center"><img src="{{ user_image }}" alt="User Image"></p>
+<hr size="1">
+<header class="ui-page-heading"><div><h1>Execute plugin</h1></div></header>
+
+<table style="margin-left:auto;margin-right:auto;border:none0; text-align:center; " width="90%">
+	<tr style="background-color:#491c0f;color:#ffffff;" >
+	</tr>
+<form name="execute_plugin" method="post" action="/almond/admin">
+<input type="hidden" name="action_type" value="execute_plugin">
+<input type="hidden" name="plugin_id" value="{{ plugin_id }}">
+<tr>
+	<td>
+	<p align="center" style="font-family: Verdana; font-size: 14px; color:#491c0f;">{{ execute }}</p>
+	<p align="center" style="font-family: Verdana; font-size: 16px; color:#ff0000">Are you sure you want to execute the plugin? (#{{ plugin_id }})</p>
+	</td>
+</tr>
+<tr>
+	<td>&nbsp;
+	</td>
+</tr>
+<tr style="text-align:center">
+	<td colspan="5" align="center">
+		<input type="submit" value="Run plugin">
+		<a href="/almond/admin?page=plugins"><input type="button" value="Abort"></a>
+</form>
+</td>
+</tr>
+</table>
+{% include 'foot.html' %}

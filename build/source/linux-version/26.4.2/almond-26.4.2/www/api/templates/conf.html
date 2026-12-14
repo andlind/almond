@@ -1,0 +1,35 @@
+{% include 'head.html' %}
+<p align="center"><img src="{{ user_image }}" alt="User Image"></p>
+<hr size="1">
+<header class="ui-page-heading"><div><h1>Scheduler configuration</h1></div></header>
+	<p align="center" style="font-family: Verdana; font-size: 14px; font-weight:bold">{{ info }} </p>
+	<table class="styled-table" width="90%">
+       		<thead>
+	    	</thead>
+	    	<tbody>
+		<tr><td align="center">
+               	<textarea rows=30 cols=70 style="align-content: left; overflow: auto" name="config" readonly>
+{%- for c in conf -%}
+{{ c }}
+{% endfor %}
+		</textarea>
+		</td>
+		</tr>
+	    	<tr>
+		    <td colspan="2" align="center">
+			    <form name="restart_scheduler" method="post" action="/almond/admin">
+       				 <input type="hidden" name="action_type" value="restart_scheduler">
+        			 <p align="center"><input type="submit" value="Restart almond process"></p>
+			    </form>
+		    </td>
+		</tr>
+	    	</tbody>
+	</table>
+<p align="center">
+<script language="javascript">document.write('<a href="' + document.referrer + '">Go back</a>');
+</script>
+</p>
+
+<hr size="1">
+
+{% include 'foot.html' %}

@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Sign in · Almond Monitor</title>
+{% include '_almond_ui.html' %}
+</head><body class="ui-auth">
+{% include '_almond_toolbar.html' %}
+<main class="ui-auth-layout"><div class="ui-panel">
+{% if logon_image %}<img src="{{ logon_image }}" alt="Almond Monitor" style="display:block;max-height:64px;max-width:200px;margin-bottom:28px">{% endif %}
+<p class="ui-eyebrow">Almond administration</p><h1>Welcome back.</h1><p class="ui-subtitle">Sign in to manage your monitoring workspace.</p>
+<p class="notice">Two-factor authentication is enabled.</p>
+<form action="/almond/admin/login" method="post">
+<input type="hidden" name="action_type" value="create_session">
+<label for="uname">Username</label><input type="text" id="uname" name="uname" placeholder="Your username" autocomplete="username" required autofocus>
+<label for="psw">Password</label><input type="password" id="psw" name="psw" placeholder="Your password" autocomplete="current-password" required>
+<label class="ui-remember"><input type="checkbox" checked="checked" name="remember"> Remember me</label>
+<button type="submit">Sign in <span aria-hidden="true">→</span></button>
+</form></div><footer class="ui-footer">Almond Monitor · Administration</footer></main>
+</body></html>
