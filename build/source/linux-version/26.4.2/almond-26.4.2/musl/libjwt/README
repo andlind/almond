@@ -1,3 +1,0 @@
-NOTE!
-For instance Alpine uses a newer version of jwt than what Almond uses for compilation.
-This is an compiled older jwt library that works with Almond.
