@@ -1,9 +1,11 @@
+# Example for a Redis exporter with latency percentiles enabled.
+# Select the metrics and label combinations exposed by your endpoint.
 metrics:
   redis_latency_percentiles_usec:
     - labels:
         cmd: "slowlog|len"
         quantile: "50"
-      type: above 
+      type: above
       thresholds:
         warning: 100
         critical: 200
@@ -29,13 +31,13 @@ metrics:
     thresholds:
       critical: 1
 
-  process_cpu_seconds_total:
-    type: above
-    thresholds:
-      warning: 0.5
-      critical: 10
+  # Cumulative CPU time and current RSS are forwarded as optional telemetry.
+  process_cpu_seconds_total: {}
+  process_resident_memory_bytes: {}
 
+  # This is an example of a rule for an endpoint that exposes request latency.
   request_latency_seconds:
+    enabled: false
     type: outside
     thresholds:
       warning:
@@ -47,6 +49,7 @@ metrics:
 
   process_open_fds:
     type: above
+    required: false
     thresholds:
       warning: 100
       critical: 200

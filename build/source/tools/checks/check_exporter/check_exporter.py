@@ -1,570 +1,399 @@
 #!/usr/bin/env python3
+"""Evaluate selected exporter samples and return a Nagios check result."""
 
 import argparse
+from concurrent.futures import Future, TimeoutError as DeadlineExpired
+from dataclasses import dataclass
+from decimal import Decimal
+from http.client import HTTPException
+from itertools import chain, combinations
+import json
+import math
+from pathlib import Path
 import re
 import sys
-import urllib.error
-import urllib.request
-from pathlib import Path
-import math
-import yaml
-from pathlib import Path
-from prometheus_client.parser import text_string_to_metric_families
+from threading import TIMEOUT_MAX, Thread
+from typing import Optional, Union
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
 
-# Matches standard Prometheus metric samples.
-METRIC_PATTERN = re.compile(
-    r'^([a-zA-Z_:][a-zA-Z0-9_:]*)'
-    r'(\{[^{}]*\})?'
-    r'\s+'
-    r'([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?'
-    r'|[+-]?Inf|NaN)'
-    r'(?:\s+-?\d+)?$'
-)
+try:
+    import yaml
+    from prometheus_client.parser import text_string_to_metric_families
+    from prometheus_client.samples import Sample
+except ImportError:
+    print("UNKNOWN: script_failure Install PyYAML and prometheus-client")
+    sys.exit(3)
 
-def validate_no_overlapping_rules(name, rules):
-    enabled_rules = [
-        rule for rule in rules
-        if rule.get("enabled", True)
-    ]
 
-    for i, first in enumerate(enabled_rules):
-        labels_a = {
-            str(key): str(value)
-            for key, value in first.get("labels", {}).items()
-        }
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+MAX_DIAGNOSTICS = 3
+EXPORTER_HEALTHY = "exporter_healthy"
+LEGACY_METRIC_NAME = re.compile(r"[a-zA-Z_:][a-zA-Z0-9_:]*")
+COMPARISONS = {"above", "below", "equal", "not_equal", "outside", "inside"}
+RANGE_COMPARISONS = {"outside", "inside"}
+EXIT_CODES = {"OK": 0, "WARNING": 1, "CRITICAL": 2, "UNKNOWN": 3}
+Number = Union[int, float]
+Threshold = Union[Number, tuple[Number, Number]]
 
-        for second in enabled_rules[i + 1:]:
-            labels_b = {
-                str(key): str(value)
-                for key, value in second.get("labels", {}).items()
-            }
 
-            # Rules overlap unless at least one shared label
-            # has a different value.
-            overlap = all(
-                labels_a[key] == labels_b[key]
-                for key in labels_a.keys() & labels_b.keys()
-            )
+class CheckError(ValueError):
+    """An error that can be shown in monitoring output."""
 
-            if overlap:
-                raise ValueError(
-                    f"Overlapping enabled rules for '{name}': "
-                    f"{labels_a} and {labels_b}"
+
+class ArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise CheckError(f"{message}. See --help.")
+
+
+class ConfigLoader(yaml.SafeLoader):
+    def flatten_mapping(self, node):
+        if not getattr(node, "_exporter_checked_keys", False):
+            seen = set()
+            for key_node, _ in node.value:
+                # Check explicit keys before PyYAML expands merges into the node.
+                if key_node.tag in {"tag:yaml.org,2002:merge", "tag:yaml.org,2002:value"}:
+                    key = key_node.value
+                else:
+                    key = self.construct_object(key_node)
+                try:
+                    if key in seen:
+                        line = key_node.start_mark.line + 1
+                        raise CheckError(f"Duplicate YAML key {key!r} at line {line}")
+                    seen.add(key)
+                except TypeError as exc:
+                    raise CheckError("YAML mapping keys must be scalar") from exc
+            node._exporter_checked_keys = True
+        super().flatten_mapping(node)
+
+
+@dataclass(frozen=True)
+class Rule:
+    name: str
+    labels: tuple[tuple[str, str], ...]
+    comparison: str
+    warning: Optional[Threshold]
+    critical: Optional[Threshold]
+    required: bool
+
+    def matches(self, labels):
+        return all(labels.get(key) == value for key, value in self.labels)
+
+    @property
+    def has_thresholds(self):
+        return self.warning is not None or self.critical is not None
+
+
+def is_finite_number(value):
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def require_finite_number(value, description):
+    if not is_finite_number(value):
+        raise CheckError(f"{description} must be a finite number")
+    return value
+
+
+def read_threshold(value, comparison, description):
+    if comparison not in RANGE_COMPARISONS:
+        return require_finite_number(value, description)
+
+    if not isinstance(value, dict) or set(value) != {"min", "max"}:
+        raise CheckError(f"{description} must contain min and max")
+    low = require_finite_number(value["min"], f"{description} min")
+    high = require_finite_number(value["max"], f"{description} max")
+    if low > high:
+        raise CheckError(f"{description} min must be <= max")
+    return low, high
+
+
+def read_rule(name, raw, location):
+    if not isinstance(raw, dict):
+        raise CheckError(f"{location} must be a mapping")
+    allowed = {"enabled", "required", "labels", "type", "thresholds"}
+    for key in raw.keys() - allowed:
+        raise CheckError(f"Unknown property {key!r} in {location}")
+
+    enabled = raw.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise CheckError(f"'enabled' in {location} must be boolean")
+
+    labels = raw.get("labels", {})
+    if not isinstance(labels, dict):
+        raise CheckError(f"'labels' in {location} must be a mapping")
+    if any(not isinstance(key, str) or not key or
+           not isinstance(value, (str, bool, int, float))
+           for key, value in labels.items()):
+        raise CheckError(f"'labels' in {location} requires string keys and scalar values")
+
+    comparison = raw.get("type", "above")
+    if not isinstance(comparison, str) or comparison not in COMPARISONS:
+        raise CheckError(f"Unsupported comparison in {location}")
+
+    thresholds = raw.get("thresholds", {})
+    if not isinstance(thresholds, dict) or thresholds.keys() - {"warning", "critical"}:
+        raise CheckError(f"'thresholds' in {location} may contain warning and critical only")
+    thresholds = {
+        level: read_threshold(value, comparison, f"{level} threshold in {location}")
+        for level, value in thresholds.items()
+    }
+
+    required = raw.get("required", bool(thresholds))
+    if not isinstance(required, bool):
+        raise CheckError(f"'required' in {location} must be boolean")
+    if not enabled:
+        return None
+    return Rule(name, tuple(sorted((key, str(value)) for key, value in labels.items())),
+                comparison, thresholds.get("warning"), thresholds.get("critical"), required)
+
+
+def load_config(path):
+    with path.open(encoding="utf-8") as file:
+        config = yaml.load(file, Loader=ConfigLoader)
+    if not isinstance(config, dict) or not isinstance(config.get("metrics"), dict):
+        raise CheckError("Config must contain a 'metrics' mapping")
+
+    rules_by_name = {}
+    for name, entries in config["metrics"].items():
+        if not isinstance(name, str) or not name:
+            raise CheckError("Metric names in the config must be nonempty strings")
+        if isinstance(entries, dict):
+            entries = [entries]
+        if not isinstance(entries, list):
+            raise CheckError(f"Config for {name!r} must be a mapping or list of rules")
+
+        rules = []
+        for number, entry in enumerate(entries, start=1):
+            rule = read_rule(name, entry, f"rule {number} for {name!r}")
+            if rule is not None:
+                rules.append(rule)
+
+        for first, second in combinations(rules, 2):
+            first_labels = dict(first.labels)
+            if not any(key in first_labels and first_labels[key] != value
+                       for key, value in second.labels):
+                raise CheckError(
+                    f"Overlapping enabled rules for {name!r}: "
+                    f"{first_labels!r} and {dict(second.labels)!r}"
                 )
 
-def format_metric_name(metric):
-    name = metric["name"]
-    labels = metric.get("labels", {})
+        if rules:
+            rules_by_name[name] = rules
 
-    if not labels:
-        return name
+    if not rules_by_name:
+        raise CheckError("Config has no enabled metric rules")
+    return rules_by_name
 
-    formatted_labels = ",".join(
-        f'{key}="{value}"'
-        for key, value in sorted(labels.items())
-    )
 
-    return f"{name}{{{formatted_labels}}}"
+def read_exporter(url, timeout):
+    request = Request(url, headers={"Accept": "text/plain; version=0.0.4; charset=utf-8"})
+    with urlopen(request, timeout=timeout) as response:
+        if not 200 <= response.status < 300:
+            raise CheckError(f"Unexpected exporter HTTP status {response.status}")
+        length = response.getheader("Content-Length")
+        length = int(length) if length is not None else None
+        if length is not None and length > MAX_RESPONSE_BYTES:
+            raise CheckError("Exporter response exceeded 16 MiB")
+        body = response.read(MAX_RESPONSE_BYTES + 1)
+        if len(body) > MAX_RESPONSE_BYTES:
+            raise CheckError("Exporter response exceeded 16 MiB")
+        if length is not None and length != len(body):
+            raise CheckError("Exporter response body did not match Content-Length")
+        return body.decode("utf-8")
 
-def fetch_metrics(url):
-    """Fetch metrics from the URL and check the HTTP response."""
 
-    request = urllib.request.Request(
-        url,
-        headers={"Accept": "text/plain"},
-        method="GET",
-    )
-
+def fetch_metrics(url, timeout):
     try:
-        with urllib.request.urlopen(request, timeout=10) as response:
-            status = response.status
-            content_type = response.headers.get(
-                "Content-Type", ""
-            )
-            body = response.read().decode("utf-8")
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError as exc:
+        raise CheckError("Invalid exporter URL") from exc
+    if parts.scheme not in {"http", "https"} or not parts.hostname or port == 0:
+        raise CheckError("Exporter URL must be an HTTP or HTTPS endpoint")
 
-    except urllib.error.HTTPError as exc:
-        raise RuntimeError(
-            f"HTTP request failed: {exc.code} {exc.reason}"
-        ) from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise RuntimeError(f"Could not reach URL: {exc}") from exc
+    response = Future()
+
+    def request():
+        try:
+            response.set_result(read_exporter(url, timeout))
+        except Exception as exc:
+            response.set_exception(exc)
+
+    # A socket timeout alone allows a server to keep sending small pieces indefinitely.
+    Thread(target=request, daemon=True).start()
+    try:
+        return response.result(timeout=timeout)
+    except HTTPError as exc:
+        exc.close()
+        raise CheckError(f"Exporter returned HTTP {exc.code}") from exc
+    except URLError as exc:
+        raise CheckError(f"Could not reach exporter: {exc.reason}") from exc
+    except (DeadlineExpired, TimeoutError) as exc:
+        raise CheckError(f"Exporter request timed out after {timeout:g}s") from exc
     except UnicodeDecodeError as exc:
-        raise RuntimeError(
-            "Response is not valid UTF-8 text"
-        ) from exc
+        raise CheckError("Exporter response is not valid UTF-8") from exc
+    except HTTPException as exc:
+        raise CheckError("Exporter returned an incomplete or invalid HTTP response") from exc
 
-    if not 200 <= status < 300:
-        raise RuntimeError(f"Unexpected HTTP status: {status}")
-
-    #print(f"[OK] HTTP status: {status}")
-    #print(f"[INFO] Content-Type: {content_type}")
-
-    return body
 
 def parse_metrics(body):
-    metrics = []
-
-    for family in text_string_to_metric_families(body):
-        for sample in family.samples:
-            metrics.append({
-                "name": sample.name,
-                "labels": dict(sample.labels),
-                "value": str(sample.value),
-            })
-
-    if not metrics:
-        raise ValueError("Endpoint returned no metric samples")
-
-    return metrics
-
-def depreicated_parse_metrics(body):
-    """Remove comments and parse metric names and values."""
-
-    metrics = []
-
-    for line_number, line in enumerate(body.splitlines(), start=1):
-        line = line.strip()
-
-        # Ignore empty lines and Prometheus comment/metadata lines.
-        if not line or line.startswith("#"):
-            continue
-
-        match = METRIC_PATTERN.fullmatch(line)
-
-        if not match:
-            raise RuntimeError(
-                f"Invalid or unsupported metric at line "
-                f"{line_number}: {line}"
-            )
-
-        name, labels, value = match.groups()
-
-        metrics.append({
-            "name": name,
-            "labels": labels or "",
-            "value": value,
-        })
-
-    if not metrics:
-        raise RuntimeError(
-            "Response contains no valid metric samples"
-        )
-
-    return metrics
-
-def load_config(config_path):
-    with Path(config_path).open("r", encoding="utf-8") as file:
-        config = yaml.safe_load(file) or {}
-
-    if not isinstance(config, dict):
-        raise ValueError("Config must be a YAML mapping")
-
-    metrics = config.get("metrics", {})
-
-    if not isinstance(metrics, dict):
-        raise ValueError("'metrics' must be a YAML mapping")
-
-    supported_types = {
-        "above", "below", "equal", "not_equal",
-        "outside", "inside",
-    }
-
-    for name, configured_rules in metrics.items():
-        if isinstance(configured_rules, dict):
-            rules = [configured_rules]
-        elif isinstance(configured_rules, list):
-            rules = configured_rules
-        else:
-            raise ValueError(
-                f"Config for '{name}' must be a mapping or list of rules"
-            )
-
-        for rule in rules:
-            if not isinstance(rule, dict):
-                raise ValueError(f"Rule for '{name}' must be a mapping")
-
-            if not isinstance(rule.get("enabled", True), bool):
-                raise ValueError(f"'enabled' for '{name}' must be boolean")
-
-            labels = rule.get("labels", {})
-            if not isinstance(labels, dict):
-                raise ValueError(f"'labels' for '{name}' must be a mapping")
-
-            comparison = rule.get("type", "above")
-            if comparison not in supported_types:
-                raise ValueError(
-                    f"Unsupported comparison '{comparison}' for '{name}'"
-                )
-
-            thresholds = rule.get("thresholds", {})
-            if not isinstance(thresholds, dict):
-                raise ValueError(
-                    f"'thresholds' for '{name}' must be a mapping"
-                )
-
-            unknown_levels = set(thresholds) - {"warning", "critical"}
-            if unknown_levels:
-                raise ValueError(
-                    f"Unknown threshold levels for '{name}': "
-                    f"{sorted(unknown_levels)}"
-                )
-
-            for level, threshold in thresholds.items():
-                if comparison in ("outside", "inside"):
-                    if (
-                        not isinstance(threshold, dict)
-                        or set(threshold) != {"min", "max"}
-                    ):
-                        raise ValueError(
-                            f"Threshold '{level}' for '{name}' "
-                            "must contain min and max"
-                        )
-
-                    values = [threshold["min"], threshold["max"]]
-
-                    if any(
-                        isinstance(value, bool)
-                        or not isinstance(value, (int, float))
-                        or not math.isfinite(value)
-                        for value in values
-                    ):
-                        raise ValueError(
-                            f"Threshold '{level}' for '{name}' "
-                            "must have finite numeric bounds"
-                        )
-
-                    if values[0] > values[1]:
-                        raise ValueError(
-                            f"Threshold '{level}' for '{name}': "
-                            "min must not exceed max"
-                        )
-                else:
-                    if (
-                        isinstance(threshold, bool)
-                        or not isinstance(threshold, (int, float))
-                        or not math.isfinite(threshold)
-                    ):
-                        raise ValueError(
-                            f"Threshold '{level}' for '{name}' "
-                            "must be a finite number"
-                        )
-
-        validate_no_overlapping_rules(name, rules)
-        metrics[name] = rules
-
-    return metrics
-
-def deprecated_load_config(config_path):
-    with Path(config_path).open("r", encoding="utf-8") as file:
-        config = yaml.safe_load(file) or {}
-
-    if not isinstance(config, dict):
-        raise ValueError("Config must be a YAML mapping")
-
-    metrics = config.get("metrics", {})
-
-    if not isinstance(metrics, dict):
-        raise ValueError("'metrics' must be a YAML mapping")
-
-    supported_types = {
-        "above", "below", "equal", "not_equal", "outside", "inside"
-    }
-
-    def validate_rule(name, rule):
-        if not isinstance(rule, dict):
-            raise ValueError(f"Rule for '{name}' must be a mapping")
-
-        if not isinstance(rule.get("enabled", True), bool):
-            raise ValueError(f"'enabled' for '{name}' must be boolean")
-
-        labels = rule.get("labels", {})
-        if not isinstance(labels, dict):
-            raise ValueError(f"'labels' for '{name}' must be a mapping")
-
-        comparison = rule.get("type", "above")
-        if comparison not in supported_types:
-            raise ValueError(
-                f"Unsupported comparison type '{comparison}' for '{name}'"
-            )
-
-        thresholds = rule.get("thresholds", {})
-        if not isinstance(thresholds, dict):
-            raise ValueError(f"'thresholds' for '{name}' must be a mapping")
-
-        if set(thresholds) - {"warning", "critical"}:
-            raise ValueError(f"Unknown threshold level for '{name}'")
-
-        for level, threshold in thresholds.items():
-            if comparison in ("outside", "inside"):
-                if not isinstance(threshold, dict) or set(threshold) != {"min", "max"}:
-                    raise ValueError(
-                        f"'{name}' {level} must contain min and max"
-                    )
-
-                bounds = [threshold["min"], threshold["max"]]
-                if (
-                    any(
-                        isinstance(v, bool)
-                        or not isinstance(v, (int, float))
-                        or not math.isfinite(v)
-                        for v in bounds
-                    )
-                    or bounds[0] > bounds[1]
-                ):
-                    raise ValueError(f"Invalid range for '{name}' {level}")
-            elif (
-                isinstance(threshold, bool)
-                or not isinstance(threshold, (int, float))
-                or not math.isfinite(threshold)
-            ):
-                raise ValueError(
-                    f"Threshold '{level}' for '{name}' must be numeric"
-                )
-
-    for name, rules in metrics.items():
-        # Keep backward compatibility with a single rule.
-        if isinstance(rules, dict):
-            rules = [rules]
-        elif not isinstance(rules, list):
-            raise ValueError(
-                f"Config for '{name}' must be a mapping or list of rules"
-            )
-
-        for rule in rules:
-            validate_rule(name, rule)
-
-        metrics[name] = rules
-
-    return metrics
-
-def evaluate_metric(metric, config):
-    name = metric["name"]
-
-    if name not in config:
-        return None, None
-
+    found = False
     try:
-        value = float(metric["value"])
-    except (ValueError, TypeError):
-        return "UNKNOWN", f"{name} has invalid numeric value"
+        for family in text_string_to_metric_families(body):
+            for sample in family.samples:
+                found = True
+                yield sample
+    except (ValueError, TypeError) as exc:
+        raise CheckError("Invalid Prometheus text response") from exc
+    if not found:
+        raise CheckError("Endpoint returned no metric samples")
 
-    if not math.isfinite(value):
-        return "UNKNOWN", f"{name} has non-finite value"
 
-    #raw_labels = metric.get("labels", "")
-    #labels = {}
+def perfdata_name(name, labels):
+    # Preserve the names already published by Almond for legacy Prometheus names.
+    if not LEGACY_METRIC_NAME.fullmatch(name):
+        name = f"_metric_{name.encode('utf-8').hex()}"
+    if not labels:
+        return name
+    encoded = "_".join(f"{key.encode('utf-8').hex()}_{value.encode('utf-8').hex()}"
+                       for key, value in sorted(labels.items()))
+    return f"{name}_labels_{encoded}"
 
-    #label_pattern = re.compile(
-    #    r'([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*"((?:\\.|[^"\\])*)"'
-    #)
 
-    #if raw_labels:
-    #    for match in label_pattern.finditer(raw_labels.strip("{}")):
-    #        key, val = match.groups()
-    #        val = (
-    #            val.replace(r"\n", "\n")
-    #               .replace(r"\"", '"')
-    #               .replace(r"\\", "\\")
-    #        )
-    #        labels[key] = val
-    labels = metric.get("labels", {})
+def describe_metric(name, labels):
+    if not labels:
+        return name
+    pairs = ",".join(f"{key}={json.dumps(value)}" for key, value in sorted(labels.items()))
+    return f"{name}{{{pairs}}}"
 
-    rules = config[name]
-    if isinstance(rules, dict):
-        rules = [rules]
 
-    severity = {"OK": 0, "WARNING": 1, "CRITICAL": 2}
-    best_state = None
-    best_problem = None
+def crosses(value, comparison, threshold):
+    if comparison == "above":
+        return value > threshold
+    if comparison == "below":
+        return value < threshold
+    if comparison == "equal":
+        return value == threshold
+    if comparison == "not_equal":
+        return value != threshold
+    low, high = threshold
+    inside = low <= value <= high
+    return inside if comparison == "inside" else not inside
 
-    for rule in rules:
-        if not rule.get("enabled", True):
+
+def check_samples(samples, rules_by_name):
+    problems = {state: [] for state in ("CRITICAL", "UNKNOWN", "WARNING")}
+    matched = set()
+    selected = {}
+    duplicate_names = set()
+
+    scraped = (sample for sample in samples if sample.name != EXPORTER_HEALTHY)
+    for sample in chain(scraped, (Sample(EXPORTER_HEALTHY, {}, 1.0),)):
+        rules = rules_by_name.get(sample.name, ())
+        rule = next((rule for rule in rules if rule.matches(sample.labels)), None)
+        if rule is None:
             continue
 
-        expected = rule.get("labels", {})
-        if any(
-            labels.get(key) != str(val)
-            for key, val in expected.items()
-        ):
+        matched.add(rule)
+        name = perfdata_name(sample.name, sample.labels)
+        if name in selected:
+            if name not in duplicate_names:
+                problems["UNKNOWN"].append(f"Ambiguous samples for performance-data name {name}")
+                duplicate_names.add(name)
+        else:
+            selected[name] = (sample, rule)
+
+    perfdata = []
+    skipped = 0
+
+    for name, (sample, rule) in selected.items():
+        if name in duplicate_names:
+            continue
+        value = sample.value
+        if not is_finite_number(value):
+            if rule.required or rule.has_thresholds:
+                detail = describe_metric(sample.name, sample.labels)
+                problems["UNKNOWN"].append(f"{detail} has a non-finite value")
+            else:
+                skipped += 1
             continue
 
-        thresholds = rule.get("thresholds", {})
-        comparison = rule.get("type", "above")
-
-        def crossed(threshold):
-            if comparison == "above":
-                return value > threshold
-            if comparison == "below":
-                return value < threshold
-            if comparison == "equal":
-                return value == threshold
-            if comparison == "not_equal":
-                return value != threshold
-            if comparison == "outside":
-                return (
-                    value < threshold["min"]
-                    or value > threshold["max"]
+        # Nagios expects a decimal number. Decimal keeps the float's shortest digits.
+        perfdata.append(f"{name}={Decimal(str(value)):f}")
+        for level, threshold in (("CRITICAL", rule.critical), ("WARNING", rule.warning)):
+            if threshold is not None and crosses(value, rule.comparison, threshold):
+                limit = "..".join(map(str, threshold)) if isinstance(threshold, tuple) else str(threshold)
+                detail = describe_metric(sample.name, sample.labels)
+                problems[level].append(
+                    f"{detail}={value} {rule.comparison} {level.lower()} limit {limit}"
                 )
-            if comparison == "inside":
-                return threshold["min"] <= value <= threshold["max"]
-            return False
-
-        state = "OK"
-        problem = None
-
-        for level in ("critical", "warning"):
-            if level not in thresholds:
-                continue
-
-            threshold = thresholds[level]
-            if crossed(threshold):
-                state = level.upper()
-
-                if comparison in ("outside", "inside"):
-                    detail = (
-                        f"{comparison} {level} range "
-                        f"{threshold['min']:g}..{threshold['max']:g}"
-                    )
-                else:
-                    detail = (
-                        f"{comparison} {level} threshold {threshold:g}"
-                    )
-
-                #label_text = raw_labels
-                #problem = f"{name}{label_text} {detail}"
-                label_text = ""
-                if labels:
-                    formatted_labels = ",".join(
-                        f'{key}="{value}"'
-                        for key, value in sorted(labels.items())
-                )
-                label_text = f"{{{formatted_labels}}}"
-                problem = f"{name}{label_text} {detail}"
                 break
 
-        if best_state is None or severity[state] > severity[best_state]:
-            best_state = state
-            best_problem = problem
+    for rules in rules_by_name.values():
+        for rule in rules:
+            if rule.required and rule not in matched:
+                detail = describe_metric(rule.name, dict(rule.labels))
+                problems["UNKNOWN"].append(f"Missing required sample for {detail}")
 
-    if best_state is None:
-        return None, None
+    if not perfdata and not problems["UNKNOWN"]:
+        problems["UNKNOWN"].append("No enabled rule matched a usable sample")
 
-    return best_state, best_problem
+    state = next((state for state, issues in problems.items() if issues), "OK")
+    issues = [issue for group in problems.values() for issue in group]
+    message = f"{state}: {len(perfdata)} metrics processed"
+    if skipped:
+        message += f" ({skipped} non-finite optional samples skipped)"
+    if issues:
+        message += "; " + "; ".join(safe_text(issue)[:200] for issue in issues[:MAX_DIAGNOSTICS])
+        if len(issues) > MAX_DIAGNOSTICS:
+            message += f"; {len(issues) - MAX_DIAGNOSTICS} more issues"
+    if perfdata:
+        message += " | " + " ".join(perfdata)
+    return state, message
 
-def main():
-    parser = argparse.ArgumentParser(
-        description="Check exporter metrics and thresholds"
-    )
-    parser.add_argument(
-        "-H", dest="url", required=True, help="Exporter URL"
-    )
-    parser.add_argument(
-        "-c", dest="config", required=True,
-        type=Path, help="Path to config file"
-    )
-    parser.add_argument(
-        "-l",
-        "--list-metrics",
-        action="store_true",
-        help="List all available metric names from the endpoint and exit"
+
+def safe_text(text):
+    return "".join(
+        r"\x7c" if char == "|" else char if char.isprintable() else ascii(char)[1:-1]
+        for char in text
     )
 
+
+def main(argv=None):
+    parser = ArgumentParser(description="Check exporter metrics and thresholds")
+    parser.add_argument("-H", dest="url", required=True, help="Exporter endpoint URL")
+    parser.add_argument("-c", dest="config", type=Path, help="Path to YAML configuration")
+    parser.add_argument("-l", "--list-metrics", action="store_true", help="List exporter metric names")
+    parser.add_argument("-t", "--timeout", type=float, default=10.0, help="HTTP deadline in seconds")
     try:
-        args = parser.parse_args()
-        
+        args = parser.parse_args(argv)
+        timeout = require_finite_number(args.timeout, "HTTP timeout")
+        if not 0 < timeout <= TIMEOUT_MAX:
+            raise CheckError("HTTP timeout must be positive and within the platform limit")
+
         if args.list_metrics:
-            body = fetch_metrics(args.url)
-            metrics = parse_metrics(body)
+            samples = parse_metrics(fetch_metrics(args.url, timeout))
+            names = sorted({sample.name for sample in samples})
+            print("Available metrics:\n" + "\n".join(map(safe_text, names)))
+            return EXIT_CODES["OK"]
 
-            names = sorted({metric["name"] for metric in metrics})
-
-            print("Available metrics:")
-            for name in names:
-                print(name)
-            return 0
-        
         if args.config is None:
-            parser.error("-c CONFIG is required unless --list-metrics is used")
-
-        config = load_config(args.config)
-        body = fetch_metrics(args.url)
-        metrics = parse_metrics(body)
-        metrics.append({
-            "name": "exporter_healthy",
-            "labels": "",
-            "value": "1",
-        })
-
-        results = []
-        perfdata = []
-        problems = []
-
-        for metric in metrics:
-            state, problem = evaluate_metric(metric, config)
-
-            if state is None:
-                continue
-
-            if state == "UNKNOWN":
-                raise RuntimeError(problem)
-
-            results.append(state)
-
-            name = metric["name"]
-            labels = metric["labels"]
-            value = metric["value"]
-
-            #perfdata.append(f"{name}{labels}={value}")
-            metric_name = format_metric_name(metric)
-            perfdata.append(f"{metric_name}={metric['value']}")
-
-            if problem:
-                problems.append(problem)
-
-        processed = len(results)
-
-        # Overall state: CRITICAL > WARNING > OK.
-        if "CRITICAL" in results:
-            state = "CRITICAL"
-            exit_code = 2
-        elif "WARNING" in results:
-            state = "WARNING"
-            exit_code = 1
-        else:
-            state = "OK"
-            exit_code = 0
-
-        message = f"{state}: {processed} metrics processed"
-
-        if state != "OK" and problems:
-            message += " " + "; ".join(problems)
-
-        if perfdata:
-            message += " | " + "; ".join(perfdata)
-
+            raise CheckError("-c CONFIG is required unless --list-metrics is used")
+        rules_by_name = load_config(args.config)
+        samples = parse_metrics(fetch_metrics(args.url, timeout))
+        state, message = check_samples(samples, rules_by_name)
         print(message)
-        return exit_code
-
-    except SystemExit as exc:
-        # Preserve normal --help behavior.
-        if exc.code == 0:
-            return 0
-
-        print(
-            f"UNKNOWN: script_failure invalid arguments",
-            file=sys.stdout,
-        )
-        return 3
-
-    except Exception as exc:
-        # Never print a traceback during normal monitoring.
-        description = str(exc).replace("\n", " ")
-        print(f"UNKNOWN: script_failure {description}")
-        return 3
+        return EXIT_CODES[state]
+    except (OSError, ValueError, yaml.YAMLError, OverflowError) as exc:
+        print(f"UNKNOWN: script_failure {safe_text(str(exc))[:400]}")
+        return EXIT_CODES["UNKNOWN"]
 
 
 if __name__ == "__main__":
     sys.exit(main())
-if __name__ == "__main__":
-    main()
