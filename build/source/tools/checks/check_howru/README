@@ -1,0 +1,2 @@
+c++ -std=c++17 -O2 -Wall -Wextra check_howru.cpp -o check_howru \
+  $(pkg-config --cflags --libs libcurl json-c)

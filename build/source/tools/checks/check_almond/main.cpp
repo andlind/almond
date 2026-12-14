@@ -1,278 +1,363 @@
+#include <charconv>
+#include <cstdlib>
 #include <iostream>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
+
 #include <curl/curl.h>
 #include <json/json.h>
 
-using namespace std;
+namespace {
 
-class ProgramOptions {
-	private:
-		string host;
-		int port;
-		string command;
-		string args;
-		string token;
-		int cid = -1;
-		bool dry_run = false;
-		bool passive = false;
-		bool verbose = false;
-	public:
-		bool parseArgs(int argc, char* argv[]) {
-			if (argc >=2 && (string(argv[1]) == "-h" || string(argv[1]) == "--help")) {
-			       printHelp();
-			       return false;
-			}
-		       			       
-			bool hasHost = false;
-			bool hasPort = false;
-			bool hasCommand = false;
-			bool hasArgs = false;
-			bool hasToken = false;
+constexpr int unknown_status = 3;
+constexpr std::size_t max_response_size = 1024 * 1024;
 
-			for (int i = 1; i < argc; i++) {
-				if (string(argv[i]) == "-H" && i+1 < argc) {
-					host = argv[++i];
-					hasHost = true;
-				}
-				else if (string(argv[i]) == "-P" && i + 1 < argc) {
-					port = stoi(argv[++i]);
-					hasPort = true;
-				}
-				else if (string(argv[i]) == "-c" && i + 1 < argc) {
-					command = argv[++i];
-					hasCommand = true;
-				}
-				else if (string(argv[i]) == "-i" && i + 1 < argc) {
-					cid = stoi(argv[++i]);
-					hasCommand = true;
-				}
-				else if (string(argv[i]) == "-a" && i + 1 < argc) {
-					args = argv[++i];
-					if (args.length() > 2)
-						hasArgs = true;
-					else {
-						printUsage();
-					}
-				}
-				else if ((string(argv[i]) == "-t" || string(argv[i]) == "--token") && (i + 1 < argc)) {
-					token = argv[++i];
-					hasToken = true;
-				}
-				else if ((string(argv[i]) == "-p") || (string(argv[i]) == "--passive")) {
-					passive = true;
-					hasArgs = true;
-				}
-				else if ((string(argv[i]) == "-d") || (string(argv[i]) == "--dry-run")) {
-					dry_run = true;
-				}
-				else if ((string(argv[i]) == "-v") || (string(argv[i]) == "--verbose")) {
-					verbose = true;
-				}
-				else if ((string(argv[i]) == "-h") || (string(argv[i]) == "--help")) {
-					printHelp();
-					return false;
-				}
+enum class Mode { active, passive, dry_run };
 
-			}
-					
-			if (!hasHost || !hasPort || !hasCommand || !hasArgs) {
-				printUsage();
-				return false;
-			}
-
-			if (!(passive) && !(hasToken)) {
-                                printTokenInformation();
-                                return false;
-                        }
-			return true;
-		}
-
-		void printUsage() {
-			cout << "Usage ./check_almond -H <host> -P <port> -c <command> -i <command_id> -a \"<command_args>\" [--verbose] [--passive] [--dry-run] [--help]" << endl;
-		}
-
-		string getHostName () {
-			return host;
-		}
-
-		int getPort() {
-			return port;
-		}
-
-		int getCommandId() {
-			return cid;
-		}
-
-		string getCommand() {
-			return command;
-		}
-
-		string getCommandArgs() {
-			return args;
-		}
-
-		string getToken() {
-			return token;
-		}
-
-		bool getDryRun () {
-			return dry_run;
-		}
-
-		bool getRunPassive() {
-			return passive;
-		}
-
-		bool isVerbose() {
-			return verbose;
-		}
-
-		void printTokenInformation() {
-			cout << "check_almond (v.1 @Almond Monitor)" << endl << endl;
-			cout << "In order to invoke an execution of a command with Almond API you need to supply a valid token." << endl;
-			cout << "This is supplied with the argument -t/--token." << endl << endl;
-			cout << "If you don´t have a valid token this can be created by the almond-token-generator found in the utilities directory on the" << endl;
-			cout << "server where Almond in installed. (Usually /opt/almond/utilities/almond-token-generator)." << endl << endl;
-			cout << "If you do not have access to creating a token you could consider running a passive check against Almond, which does not require a token." << endl;
-			cout << "In this case you do not need to supply arguments, but insted use the parameter -p/--passive to this command." << endl;
-		}	
-
-		void printConfig() {
-			cout << "check_almond (v.1 @Almond Monitor)" << endl << endl;
-			cout << "Will try to invoke Almond API with the following parameters contributed:" << endl << endl;
-			cout << "Host: " << host << endl;
-			cout << "Port: " << port << endl;
-			cout << "Command: " << command << endl;
-			cout << "Arguments: " << args << endl;
-			cout << "Passive: " << (passive ? "yes" : "no") << endl;
-			cout << "Dry run: " << (dry_run ? "yes" : "no") << endl;
-			if (!passive) {
-				cout << "Token: " << token << endl;
-			}
-		}
-
-		void printHelp() {
-			cout << endl << "check_almond (v.1 @Almond Monitor)" << endl << endl;
-			printUsage();
-			cout << endl;
-			cout << "-H\t\tHostname to query [value: string]" << endl;
-			cout << "-P\t\tPort used by Almond on host [value: integer]" << endl;
-			cout << "-c\t\tThe command to be executed by Almond [value: string][example: check_memory]" << endl;
-			cout << "-i\t\tCommand id to be executed by Almond, used insted of -c [value: integer]" << endl;
-			cout << "-a\t\tArguments to be passed to command [value: string][example: \"-W 85% -C 95%\"]" << endl;
-			cout << "-t\t\tToken needed to execute command against Almond API [value:string]" << endl;
-			cout << "-p\t\tDo not execute command, just get Almonds latest retun values [default value: false][optional]" << endl;
-			cout << "-d\t\tDry run, run the command but do not add the result to Almond process [default value: false][optional]" << endl;
-			cout << "-h\t\tPrint help" << endl << endl;
-		}
+struct Options {
+    std::string host;
+    int port = 0;
+    std::string check;
+    std::optional<int> id;
+    std::optional<std::string> args;
+    std::string local_token;
+    std::string bearer_token;
+    long timeout = 60;
+    Mode mode = Mode::active;
+    bool https = false;
+    bool verbose = false;
+    bool help = false;
 };
 
-static size_t WriteCallback(void *contents, size_t size, size_t nmemb, void *userp) {
-	((std::string*)userp)->append((char*)contents, size * nmemb);
-    	return size * nmemb;
+void print_help()
+{
+    std::cout <<
+        "Usage: check_almond -H HOST -P PORT (-c CHECK | -i ID) [options]\n"
+        "  -p, --passive         Read the last stored result\n"
+        "  -d, --dry-run         Execute without saving the result (requires -a)\n"
+        "  -a, --args ARGS       Override the configured check arguments\n"
+        "  -t, --token TOKEN     Local Almond execution token (or ALMOND_LOCAL_TOKEN)\n"
+        "      --bearer-token T  IAM access token (or ALMOND_ACCESS_TOKEN)\n"
+        "      --https           Use HTTPS (or give -H an https:// prefix)\n"
+        "  -T, --timeout SEC     Total request timeout in seconds (default: 60)\n"
+        "  -v, --verbose         Print request diagnostics to stderr\n"
+        "  -h, --help            Print this help\n";
 }
 
-bool isValidJson(const std::string& jsonStr) {
-   	Json::Value jsonData;
-    	Json::Reader jsonReader;
-    	return jsonReader.parse(jsonStr, jsonData);
+int positive_integer(std::string_view value, int max, const char* message)
+{
+    int number = 0;
+    const auto end = value.data() + value.size();
+    const auto result = std::from_chars(value.data(), end, number);
+    if (result.ec != std::errc{} || result.ptr != end || number < 1 || number > max)
+        throw std::runtime_error(message);
+    return number;
 }
 
-string curlPostRequest(const string& url, const string& jsonData) {
-	CURL *curl;
-	CURLcode res;
-	string readBuffer;
+Options parse_options(int argc, char* argv[])
+{
+    Options options;
+    bool passive = false;
+    bool dry_run = false;
+    std::optional<std::string> local_token;
+    std::optional<std::string> bearer_token;
 
-	curl_global_init(CURL_GLOBAL_DEFAULT);
-	curl = curl_easy_init();
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view flag(argv[i]);
+        const auto value = [&]() -> const char* {
+            if (++i == argc)
+                throw std::runtime_error("Missing option value. See --help.");
+            return argv[i];
+        };
 
-	if (curl) {
-		curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-        	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
-        	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &readBuffer);
-		curl_easy_setopt(curl, CURLOPT_POSTFIELDS, jsonData.c_str());
-		curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L); 
-		
-		struct curl_slist *headers = NULL;
-        	headers = curl_slist_append(headers, "Content-Type: application/json");
-        	curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+        if (flag == "-h" || flag == "--help") {
+            options.help = true;
+            return options;
+        } else if (flag == "-H")
+            options.host = value();
+        else if (flag == "-P")
+            options.port = positive_integer(value(), 65535, "Port must be an integer from 1 to 65535");
+        else if (flag == "-c")
+            options.check = value();
+        else if (flag == "-i")
+            options.id = positive_integer(value(), std::numeric_limits<int>::max(), "Check ID must be a positive integer");
+        else if (flag == "-a" || flag == "--args")
+            options.args = value();
+        else if (flag == "-t" || flag == "--token")
+            local_token = value();
+        else if (flag == "--bearer-token")
+            bearer_token = value();
+        else if (flag == "-T" || flag == "--timeout")
+            options.timeout = positive_integer(value(), std::numeric_limits<int>::max(), "Timeout must be a positive number of seconds");
+        else if (flag == "-p" || flag == "--passive")
+            passive = true;
+        else if (flag == "-d" || flag == "--dry-run")
+            dry_run = true;
+        else if (flag == "--https")
+            options.https = true;
+        else if (flag == "-v" || flag == "--verbose")
+            options.verbose = true;
+        else
+            throw std::runtime_error("Unrecognized option. See --help.");
+    }
 
-		res = curl_easy_perform(curl);
-        	if (res != CURLE_OK)
-               		throw std::runtime_error(curl_easy_strerror(res));
+    if (options.host.empty() || !options.port || (!options.id && options.check.empty()))
+        throw std::runtime_error("Specify -H HOST, -P PORT and -c CHECK or -i ID. See --help.");
+    if (passive && dry_run)
+        throw std::runtime_error("Choose either --passive or --dry-run");
+    if (passive) {
+        options.mode = Mode::passive;
+        return options;
+    }
+    if (dry_run) {
+        if (!options.args)
+            throw std::runtime_error("--dry-run requires -a so Almond can return the check's exit code");
+        options.mode = Mode::dry_run;
+    }
 
-        	curl_easy_cleanup(curl);
-        	curl_slist_free_all(headers);
-	}
-	curl_global_cleanup();
-    	return readBuffer;
+    if (!local_token && !bearer_token) {
+        if (const char* token = std::getenv("ALMOND_LOCAL_TOKEN"); token && *token)
+            local_token = token;
+        if (const char* token = std::getenv("ALMOND_ACCESS_TOKEN"); token && *token)
+            bearer_token = token;
+    }
+    if (local_token && bearer_token)
+        throw std::runtime_error("Specify a single execution credential");
+    if (bearer_token) {
+        if (bearer_token->empty() || bearer_token->find_first_not_of(
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~+/=") != std::string::npos)
+            throw std::runtime_error("Invalid Bearer token format");
+        options.bearer_token = std::move(*bearer_token);
+    } else {
+        if (!local_token || local_token->empty())
+            throw std::runtime_error("An execution token is required");
+        options.local_token = std::move(*local_token);
+    }
+    return options;
 }
 
-int main(int argc, char* argv[]) {
-	string json_string = "";
-	string response = "";
-	string url;
-	Json::Value root;
-        Json::Reader reader;
-	bool runPassive = false;
-	ProgramOptions options;
-	int retCode = 0;
+std::string endpoint(const Options& options)
+{
+    std::string host = options.host;
+    bool https = options.https;
+    if (host.compare(0, 8, "https://") == 0) {
+        https = true;
+        host.erase(0, 8);
+    } else if (host.compare(0, 7, "http://") == 0) {
+        if (https)
+            throw std::runtime_error("--https conflicts with an http:// host");
+        host.erase(0, 7);
+    }
 
-	if (!options.parseArgs(argc, argv)) {
-		//std::cerr << "Usage ./check_almond -H <host> -P <port> [--dry-run]" << endl;
-		return -1;
-	}
-	if (options.isVerbose())
-		options.printConfig();
-	runPassive = options.getRunPassive();
-	if (runPassive) {
-		json_string = "{\"action\":\"read\", \"";
-	}
-	else {
-		json_string = "{\"action\":\"execute\", \"";
-	}
-	int commandId = options.getCommandId();
-	if (commandId != -1) {
-		json_string += "id\":\"" + to_string(commandId) + "\", ";
-	}
-	else {
-		json_string += "name\":\"" + options.getCommand() + "\", ";
-	}
-	if (runPassive) {
-		json_string += "\"flags\":\"verbose\"}";
-	}
-	else {
-		json_string += "\"args\":\"" + options.getCommandArgs() + "\", \"flags\":\"verbose\", ";
-		json_string += "\"token\":\"" + options.getToken() + "\"}";
-	}
-	url = options.getHostName() + ":" + to_string(options.getPort());   
-	if (!isValidJson(json_string)) {
-		throw std::runtime_error("Invalid JSON format");
-		return -1;
-	}
-	try {
-		response = curlPostRequest(url, json_string);
-	}
-	catch (const exception& e) {
-		std::cerr << "Request failed: " << e.what() << endl;
-		return -2;
-	}
-	if (!reader.parse(response, root)) {
-        	cout << "Error parsing json" << endl;
-                return -2;
+    constexpr std::string_view host_characters =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-_:%[]";
+    if (host.empty() || host.find_first_not_of(host_characters) != std::string::npos)
+        throw std::runtime_error("Invalid host. Supply a hostname or IP address and use -P for the port.");
+    if (host.find(':') != std::string::npos && host.front() != '[')
+        host = '[' + host + ']';
+
+    return std::string(https ? "https://" : "http://") + host + ':' + std::to_string(options.port) + '/';
+}
+
+std::string make_request(const Options& options)
+{
+    Json::Value request(Json::objectValue);
+    if (options.id)
+        request["id"] = std::to_string(*options.id);
+    else
+        request["name"] = options.check;
+
+    request["flags"] = "verbose";
+    if (options.mode == Mode::passive) {
+        request["action"] = "read";
+    } else {
+        if (options.mode == Mode::dry_run) {
+            request["action"] = "execute";
+            request["flags"] = "dry";
+        } else {
+            request["action"] = options.args ? "execute" : "runread";
         }
-	if (runPassive) {
-		string sCode = root["pluginStatusCode"].asString();
-		retCode = stoi(sCode);
-		string output = root["pluginOutput"].asString();
-		cout << output << endl;
-	}
-	else {
-		string sCode = root["result"]["pluginStatusCode"].asString();
-		retCode = stoi(sCode);
-		string output = root["result"]["pluginOutput"].asString();
-		cout << output << endl;
-	}
+        if (options.args)
+            request["args"] = *options.args;
+        if (!options.local_token.empty())
+            request["token"] = options.local_token;
+    }
+    Json::StreamWriterBuilder writer;
+    writer["indentation"] = "";
+    return Json::writeString(writer, request);
+}
 
-	return retCode;
+class CurlSession {
+public:
+    CurlSession()
+    {
+        if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK)
+            throw std::runtime_error("Could not initialize libcurl");
+    }
+    ~CurlSession() { curl_global_cleanup(); }
+    CurlSession(const CurlSession&) = delete;
+    CurlSession& operator=(const CurlSession&) = delete;
+};
+
+using Headers = std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)>;
+
+void append_header(Headers& headers, const char* value)
+{
+    auto* list = curl_slist_append(headers.get(), value);
+    if (!list)
+        throw std::runtime_error("Could not build HTTP headers");
+    headers.release();
+    headers.reset(list);
+}
+
+struct ResponseBody {
+    std::string text;
+    bool too_large = false;
+};
+
+size_t receive(char* data, size_t size, size_t count, void* context) noexcept
+{
+    auto& response = *static_cast<ResponseBody*>(context);
+    if (size != 0 && count > (max_response_size - response.text.size()) / size) {
+        response.too_large = true;
+        return 0;
+    }
+    const size_t bytes = size * count;
+    try {
+        response.text.append(data, bytes);
+    } catch (...) {
+        return 0;
+    }
+    return bytes;
+}
+
+std::string post(const Options& options, const std::string& url, const std::string& request)
+{
+    const CurlSession session;
+    ResponseBody response;
+    Headers headers(nullptr, curl_slist_free_all);
+    append_header(headers, "Content-Type: application/json");
+    if (!options.bearer_token.empty())
+        append_header(headers, ("Authorization: Bearer " + options.bearer_token).c_str());
+
+    std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), curl_easy_cleanup);
+    if (!curl)
+        throw std::runtime_error("Could not allocate an HTTP request");
+
+    const auto set_option = [&](CURLoption option, auto value) {
+        if (curl_easy_setopt(curl.get(), option, value) != CURLE_OK)
+            throw std::runtime_error("Could not configure the HTTP request");
+    };
+
+    set_option(CURLOPT_URL, url.c_str());
+    set_option(CURLOPT_HTTPHEADER, headers.get());
+    set_option(CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(request.size()));
+    set_option(CURLOPT_POSTFIELDS, request.data());
+    set_option(CURLOPT_WRITEFUNCTION, static_cast<curl_write_callback>(receive));
+    set_option(CURLOPT_WRITEDATA, &response);
+    set_option(CURLOPT_CONNECTTIMEOUT, 5L);
+    set_option(CURLOPT_TIMEOUT, options.timeout);
+    set_option(CURLOPT_NOSIGNAL, 1L);
+    set_option(CURLOPT_SSL_VERIFYPEER, 1L);
+    set_option(CURLOPT_SSL_VERIFYHOST, 2L);
+    if (const char* ca_bundle = std::getenv("CURL_CA_BUNDLE"); ca_bundle && *ca_bundle)
+        set_option(CURLOPT_CAINFO, ca_bundle);
+
+    const CURLcode result = curl_easy_perform(curl.get());
+    if (response.too_large)
+        throw std::runtime_error("Almond response exceeded 1 MiB");
+    if (result != CURLE_OK)
+        throw std::runtime_error(std::string("Almond request failed: ") + curl_easy_strerror(result));
+
+    long status = 0;
+    if (curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &status) != CURLE_OK)
+        throw std::runtime_error("Could not read the Almond HTTP status");
+    if (status < 200 || status >= 300)
+        throw std::runtime_error("Almond returned HTTP " + std::to_string(status));
+    return std::move(response.text);
+}
+
+struct CheckResult {
+    int code;
+    std::string output;
+};
+
+CheckResult parse_result(const std::string& response, Mode mode)
+{
+    Json::CharReaderBuilder builder;
+    builder["collectComments"] = false;
+    builder["allowComments"] = false;
+    builder["allowTrailingCommas"] = false;
+    builder["failIfExtra"] = true;
+    builder["rejectDupKeys"] = true;
+    builder["stackLimit"] = 64;
+    const std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
+    Json::Value root;
+    if (!reader->parse(response.data(), response.data() + response.size(), &root, nullptr) || !root.isObject())
+        throw std::runtime_error("Almond returned an invalid JSON object");
+
+    const Json::Value& reply = root;
+    if (reply["return"] == "Access denied: You need a valid token.")
+        throw std::runtime_error("Almond denied the execution request");
+    if (reply["almond"] == "Invalid check - no such plugin or flag")
+        throw std::runtime_error("Almond could not find the requested check");
+    if (reply.isMember("failedToRun"))
+        throw std::runtime_error("Almond could not execute the requested check");
+
+    const Json::Value& object = mode == Mode::passive ? reply : reply["result"];
+    if (!object.isObject() || !object["pluginOutput"].isString())
+        throw std::runtime_error("Almond returned no check result");
+
+    const auto& status = object["pluginStatusCode"];
+    if ((status.type() == Json::intValue || status.type() == Json::uintValue) && status.isInt()) {
+        const int code = status.asInt();
+        if (code >= 0 && code <= unknown_status)
+            return {code, object["pluginOutput"].asString()};
+    }
+    if (status.isString()) {
+        const auto code = status.asString();
+        if (code.size() == 1 && code[0] >= '0' && code[0] <= '3')
+            return {code[0] - '0', object["pluginOutput"].asString()};
+    }
+    throw std::runtime_error("Almond returned an invalid Nagios status code");
+}
+
+}  // namespace
+
+int main(int argc, char* argv[])
+{
+    try {
+        const auto options = parse_options(argc, argv);
+        if (options.help) {
+            print_help();
+            return 0;
+        }
+
+        const auto url = endpoint(options);
+        if (options.verbose) {
+            const char* mode = options.mode == Mode::passive ? "passive"
+                : options.mode == Mode::dry_run ? "dry-run" : "active";
+            std::cerr << "check_almond: " << mode << " request to " << url
+                      << " (timeout " << options.timeout << "s)\n";
+        }
+
+        const auto result = parse_result(post(options, url, make_request(options)), options.mode);
+        if (result.output.empty()) {
+            constexpr const char* status_names[] = {"OK", "WARNING", "CRITICAL", "UNKNOWN"};
+            std::cout << status_names[result.code] << " - Almond returned an empty plugin output\n";
+        } else {
+            std::cout << result.output;
+            if (result.output.back() != '\n')
+                std::cout << '\n';
+        }
+        return result.code;
+    } catch (const std::exception& error) {
+        std::cout << "UNKNOWN - " << error.what() << '\n';
+        return unknown_status;
+    }
 }

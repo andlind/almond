@@ -1,13 +1,17 @@
 cmake_minimum_required(VERSION 3.14)
-project(check_almond)
+project(check_almond LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 17)
-
-# Find the required libraries on your system
 find_package(CURL REQUIRED)
-find_package(jsoncpp REQUIRED)
+find_package(jsoncpp CONFIG REQUIRED)
 
 add_executable(check_almond main.cpp)
+target_compile_features(check_almond PRIVATE cxx_std_17)
+set_target_properties(check_almond PROPERTIES CXX_EXTENSIONS OFF)
 
-# Link the libraries to your target
-target_link_libraries(check_almond  PRIVATE CURL::libcurl jsoncpp_lib)
+if(TARGET JsonCpp::JsonCpp)
+    target_link_libraries(check_almond PRIVATE CURL::libcurl JsonCpp::JsonCpp)
+elseif(TARGET jsoncpp_lib)
+    target_link_libraries(check_almond PRIVATE CURL::libcurl jsoncpp_lib)
+else()
+    target_link_libraries(check_almond PRIVATE CURL::libcurl jsoncpp_static)
+endif()
