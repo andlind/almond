@@ -1,57 +1,34 @@
 cmake_minimum_required(VERSION 3.14)
-cmake_policy(SET CMP0135 NEW)
-project(check_prometheus)
+project(check_prometheus LANGUAGES CXX)
 
-# ==========================================
-# 1. GLOBAL RPATH REMOVAL (Must be before FetchContent)
-# ==========================================
-set(CMAKE_SKIP_RPATH TRUE)
-set(CMAKE_SKIP_BUILD_RPATH TRUE)
-set(CMAKE_SKIP_INSTALL_RPATH TRUE)
-set(CMAKE_BUILD_RPATH_USE_ORIGIN FALSE)
-set(BUILD_SHARED_LIBS OFF CACHE BOOL "Build static libraries" FORCE)
-set(CPR_FORCE_USE_SYSTEM_CURL OFF CACHE BOOL "" FORCE)
+if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+endif()
 
-# Optional but recommended for Nagios plugins: 
-# Force static linking so CPR/cURL don't generate shared object (.so) dependencies at all.
-# set(BUILD_SHARED_LIBS OFF)
-
-set(CMAKE_CXX_STANDARD 17)
+find_package(CURL 7.62 REQUIRED)
+find_package(nlohmann_json 3.11.3 CONFIG QUIET)
+find_package(cxxopts 3.1.1 CONFIG QUIET)
 
 include(FetchContent)
-
-FetchContent_Declare(
-  cpr
-  GIT_REPOSITORY https://github.com/libcpr/cpr.git
-  GIT_TAG 1.10.4
-)
-FetchContent_MakeAvailable(cpr)
-
-FetchContent_Declare(
-  nlohmann_json
-  URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz
-  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-)
-FetchContent_MakeAvailable(nlohmann_json)
-
-FetchContent_Declare(
-  cxxopts
-  GIT_REPOSITORY https://github.com/jarro2783/cxxopts.git
-  GIT_TAG v3.1.1
-)
-FetchContent_MakeAvailable(cxxopts)
+if(NOT TARGET nlohmann_json::nlohmann_json)
+    FetchContent_Declare(nlohmann_json
+        URL https://codeload.github.com/nlohmann/json/tar.gz/refs/tags/v3.11.3
+        URL_HASH SHA256=0d8ef5af7f9794e3263480193c491549b2ba6cc74bb018906202ada498a79406)
+    FetchContent_MakeAvailable(nlohmann_json)
+endif()
+if(NOT TARGET cxxopts::cxxopts)
+    FetchContent_Declare(cxxopts
+        URL https://codeload.github.com/jarro2783/cxxopts/tar.gz/refs/tags/v3.1.1
+        URL_HASH SHA256=523175f792eb0ff04f9e653c90746c12655f10cb70f1d5e6d6d9491420298a08)
+    FetchContent_MakeAvailable(cxxopts)
+endif()
 
 add_executable(check_prometheus main.cpp)
+target_compile_features(check_prometheus PRIVATE cxx_std_17)
+set_target_properties(check_prometheus PROPERTIES CXX_EXTENSIONS OFF)
+target_link_libraries(check_prometheus PRIVATE CURL::libcurl nlohmann_json::nlohmann_json cxxopts::cxxopts)
 
-# ==========================================
-# 2. TARGET RPATH REMOVAL (Must be after add_executable)
-# ==========================================
-set_target_properties(check_prometheus PROPERTIES
-    BUILD_RPATH ""
-    INSTALL_RPATH ""
-)
-
-target_link_libraries(check_prometheus PRIVATE cpr::cpr nlohmann_json::nlohmann_json cxxopts::cxxopts)
-
-# Assuming you install this via CMake for your RPM %install phase:
-install(TARGETS check_prometheus DESTINATION /opt/almond/plugins)
+if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
+    set(CMAKE_INSTALL_PREFIX "/opt/almond" CACHE PATH "Install prefix" FORCE)
+endif()
+install(TARGETS check_prometheus RUNTIME DESTINATION plugins)
