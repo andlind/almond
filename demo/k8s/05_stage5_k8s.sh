@@ -4,6 +4,7 @@ set -euo pipefail
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 demo_dir="$(cd -- "$script_dir/.." && pwd)"
 log_file="${TMPDIR:-/tmp}/almond-demo-grafana-port-forward.log"
+pid_file="${TMPDIR:-/tmp}/almond-demo-redpanda-port-forwards.pids"
 
 if ! kubectl get service prometheus -n prometheus >/dev/null 2>&1; then
   echo "Prometheus service not found in namespace prometheus. Run ./04_stage4_k8s.sh first." >&2
@@ -34,6 +35,7 @@ kubectl rollout status -n grafana deployment/grafana --timeout=180s
 
 nohup kubectl port-forward -n grafana service/grafana 3000:3000 >"$log_file" 2>&1 </dev/null &
 port_forward_pid=$!
+printf '%s\n' "$port_forward_pid" >> "$pid_file"
 
 for _ in 1 2 3 4 5 6 7 8 9 10; do
   if ! kill -0 "$port_forward_pid" 2>/dev/null; then

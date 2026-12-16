@@ -1,0 +1,14 @@
+*
+!private/
+private/*
+!private/almond-naemon-integration
+!private/check_howru
+!private/libjsoncpp.so.26
+!private/icinga/
+private/icinga/*
+!private/icinga/almond-icinga-integration
+!private/icinga/check_howru
+!private/checkmk/
+private/checkmk/*
+!private/checkmk/almond-checkmk-integration
+!private/checkmk/check_howru

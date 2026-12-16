@@ -1,0 +1,62 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: site
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 3Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: omd
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: omd
+  template:
+    metadata:
+      labels:
+        app: omd
+    spec:
+      containers:
+        - name: omd
+          image: consol/omd-labs-debian:latest
+          ports:
+            - name: https
+              containerPort: 443
+          readinessProbe:
+            tcpSocket:
+              port: https
+            initialDelaySeconds: 30
+            periodSeconds: 10
+          volumeMounts:
+            - name: site
+              mountPath: /omd/sites/demo
+            - name: setup
+              mountPath: /root/ansible_dropin/playbook.yml
+              subPath: playbook.yml
+      volumes:
+        - name: site
+          persistentVolumeClaim:
+            claimName: site
+        - name: setup
+          configMap:
+            name: omd-setup
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: omd
+spec:
+  selector:
+    app: omd
+  ports:
+    - name: https
+      port: 443
+      targetPort: https

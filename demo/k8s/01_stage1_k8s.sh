@@ -16,7 +16,6 @@ stop_existing_port_forwards() {
         kill "$pid"
       fi
     done
-  rm -f "$pid_file"
 }
 
 start_port_forward() {

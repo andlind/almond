@@ -1,0 +1,135 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: icinga-database
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 3Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: icinga-database
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {app: icinga-database}
+  template:
+    metadata:
+      labels: {app: icinga-database}
+    spec:
+      containers:
+        - name: database
+          image: mariadb:11.4
+          env:
+            - {name: MARIADB_DATABASE, value: icingadb}
+            - {name: MARIADB_USER, value: icinga}
+            - name: MARIADB_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: icinga-web-credentials, key: database-password}
+            - name: MARIADB_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: icinga-web-credentials, key: database-root-password}
+          ports:
+            - {name: mysql, containerPort: 3306}
+          readinessProbe:
+            exec:
+              command: ["/bin/sh", "-c", 'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb-admin -u root ping --silent']
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/mysql}
+            - {name: init, mountPath: /docker-entrypoint-initdb.d, readOnly: true}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: icinga-database}
+        - name: init
+          configMap: {name: icinga-db-init, defaultMode: 0555}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: icinga-database
+spec:
+  selector: {app: icinga-database}
+  ports:
+    - {name: mysql, port: 3306}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: icinga-redis
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: icinga-redis}
+  template:
+    metadata:
+      labels: {app: icinga-redis}
+    spec:
+      containers:
+        - name: redis
+          image: redis:7.4-alpine
+          command: ["/bin/sh", "-c"]
+          args:
+            - 'umask 077; printf "requirepass %s\n" "$REDIS_PASSWORD" > /tmp/redis.conf; exec redis-server /tmp/redis.conf'
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: icinga-web-credentials, key: redis-password}
+          ports:
+            - {name: redis, containerPort: 6379}
+          readinessProbe:
+            tcpSocket: {port: redis}
+            periodSeconds: 5
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: icinga-redis
+spec:
+  selector: {app: icinga-redis}
+  ports:
+    - {name: redis, port: 6379}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: icingadb
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: icingadb}
+  template:
+    metadata:
+      labels: {app: icingadb}
+    spec:
+      containers:
+        - name: icingadb
+          image: icinga/icingadb:latest
+          env:
+            - {name: ICINGADB_REDIS_HOST, value: icinga-redis}
+            - {name: ICINGADB_REDIS_PORT, value: "6379"}
+            - name: ICINGADB_REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: icinga-web-credentials, key: redis-password}
+            - {name: ICINGADB_DATABASE_TYPE, value: mysql}
+            - {name: ICINGADB_DATABASE_HOST, value: icinga-database}
+            - {name: ICINGADB_DATABASE_DATABASE, value: icingadb}
+            - {name: ICINGADB_DATABASE_USER, value: icinga}
+            - name: ICINGADB_DATABASE_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: icinga-web-credentials, key: database-password}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: icinga-web
+spec:
+  selector: {app: omd}
+  ports:
+    - {name: web, port: 8080, targetPort: web}

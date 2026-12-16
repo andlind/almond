@@ -4,6 +4,7 @@ set -euo pipefail
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 demo_dir="$(cd -- "$script_dir/.." && pwd)"
 log_file="${TMPDIR:-/tmp}/almond-demo-prometheus-port-forward.log"
+pid_file="${TMPDIR:-/tmp}/almond-demo-redpanda-port-forwards.pids"
 
 if ! kubectl get service howru-api -n howru-proxy >/dev/null 2>&1; then
   echo "HowRU API service not found in namespace howru-proxy. Run ./02_stage2_k8s.sh first." >&2
@@ -36,6 +37,7 @@ kubectl rollout status -n prometheus deployment/prometheus --timeout=180s
 
 nohup kubectl port-forward -n prometheus service/prometheus 9090:9090 >"$log_file" 2>&1 </dev/null &
 port_forward_pid=$!
+printf '%s\n' "$port_forward_pid" >> "$pid_file"
 
 for _ in 1 2 3 4 5 6 7 8 9 10; do
   if ! kill -0 "$port_forward_pid" 2>/dev/null; then

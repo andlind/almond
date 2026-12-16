@@ -1,0 +1,7 @@
+---
+- hosts: all
+  tasks:
+    - name: Select Icinga 2 as the monitoring core
+      command: omd config demo set CORE icinga2
+    - name: Install Almond integration and Icinga Web configuration
+      command: /bin/sh /opt/almond/bootstrap/prepare-icinga.sh

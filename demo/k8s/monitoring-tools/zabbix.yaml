@@ -1,0 +1,156 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: almond-integrations-zabbix
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: database
+  namespace: almond-integrations-zabbix
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: database
+  namespace: almond-integrations-zabbix
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: database
+  template:
+    metadata:
+      labels:
+        app: database
+    spec:
+      containers:
+        - name: database
+          image: mariadb:11.4
+          args: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_bin", "--log-bin-trust-function-creators=1"]
+          env:
+            - name: MARIADB_DATABASE
+              value: zabbix
+            - name: MARIADB_USER
+              value: zabbix
+            - name: MARIADB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: database-credentials
+                  key: password
+            - name: MARIADB_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: database-credentials
+                  key: root-password
+          ports:
+            - containerPort: 3306
+          readinessProbe:
+            exec:
+              command: ["/usr/local/bin/healthcheck.sh", "--connect", "--innodb_initialized"]
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/mysql
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: database
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: database
+  namespace: almond-integrations-zabbix
+spec:
+  selector:
+    app: database
+  ports:
+    - port: 3306
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: zabbix
+  namespace: almond-integrations-zabbix
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: zabbix
+  template:
+    metadata:
+      labels:
+        app: zabbix
+    spec:
+      containers:
+        - name: server
+          image: zabbix/zabbix-server-mysql:alpine-7.0-latest
+          env:
+            - name: DB_SERVER_HOST
+              value: database
+            - name: MYSQL_DATABASE
+              value: zabbix
+            - name: MYSQL_USER
+              value: zabbix
+            - name: MYSQL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: database-credentials
+                  key: password
+          ports:
+            - name: zabbix
+              containerPort: 10051
+          readinessProbe:
+            tcpSocket:
+              port: zabbix
+            initialDelaySeconds: 10
+            periodSeconds: 10
+        - name: web
+          image: zabbix/zabbix-web-nginx-mysql:alpine-7.0-latest
+          env:
+            - name: DB_SERVER_HOST
+              value: database
+            - name: MYSQL_DATABASE
+              value: zabbix
+            - name: MYSQL_USER
+              value: zabbix
+            - name: MYSQL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: database-credentials
+                  key: password
+            - name: ZBX_SERVER_HOST
+              value: localhost
+          ports:
+            - name: web
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /
+              port: web
+            initialDelaySeconds: 10
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: zabbix
+  namespace: almond-integrations-zabbix
+spec:
+  selector:
+    app: zabbix
+  ports:
+    - name: web
+      port: 8080
+      targetPort: web

@@ -1,0 +1,7 @@
+---
+- hosts: all
+  tasks:
+    - name: Select Naemon as the monitoring core
+      command: omd config demo set CORE naemon
+    - name: Install Almond integration and Thruk login
+      command: /bin/sh /opt/almond/bootstrap/prepare-naemon.sh

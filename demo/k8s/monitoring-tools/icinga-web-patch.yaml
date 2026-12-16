@@ -1,0 +1,99 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: omd
+spec:
+  template:
+    spec:
+      nodeSelector:
+        kubernetes.io/arch: arm64
+      containers:
+        - name: omd
+          image: almond-icinga:local
+          imagePullPolicy: Never
+          command: ["/bin/bash", "/opt/almond/bootstrap/run-icinga.sh"]
+          env:
+            - name: ICINGA_API_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: icinga-web-credentials, key: integration-password}
+            - name: ICINGAWEB_API_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: icinga-web-credentials, key: web-api-password}
+            - name: ICINGADB_REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: icinga-web-credentials, key: redis-password}
+          readinessProbe:
+            tcpSocket: null
+            exec:
+              command: ["/bin/sh", "/opt/almond/bootstrap/icinga-ready.sh"]
+          volumeMounts:
+            - name: almond-bootstrap
+              mountPath: /opt/almond/bootstrap
+              readOnly: true
+            - name: almond-config
+              mountPath: /opt/almond/config
+              readOnly: true
+        - name: icingaweb
+          image: icinga/icingaweb2:latest
+          ports:
+            - name: web
+              containerPort: 8080
+          readinessProbe:
+            tcpSocket:
+              port: web
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          env:
+            - {name: ICINGAWEB_SERIALIZER_COMPAT, value: "0"}
+            - {name: icingaweb_enabledModules, value: icingadb}
+            - {name: icingaweb_authentication_Database_backend, value: db}
+            - {name: icingaweb_authentication_Database_resource, value: icingaweb}
+            - {name: icingawebXconfigXglobalXconfig_resource, value: icingaweb}
+            - {name: icingaweb_config_logging_log, value: php}
+            - {name: icingaweb_roles_Administrators_users, value: omdadmin}
+            - {name: icingaweb_roles_Administrators_permissions, value: "*"}
+            - name: icingaweb_passwords_Database_omdadmin
+              valueFrom:
+                secretKeyRef: {name: icinga-web-credentials, key: web-password}
+            - {name: icingaweb_modules_icingadb_config_icingadb_resource, value: icingadb}
+            - {name: icingaweb_modules_icingadb_redis_redis1_host, value: icinga-redis}
+            - {name: icingaweb_modules_icingadb_redis_redis1_port, value: "6379"}
+            - name: icingaweb_modules_icingadb_redis_redis1_password
+              valueFrom:
+                secretKeyRef: {name: icinga-web-credentials, key: redis-password}
+            - {name: icingaweb_modules_icingadb_commandtransports_icinga2_transport, value: api}
+            - {name: icingaweb_modules_icingadb_commandtransports_icinga2_host, value: localhost}
+            - {name: icingaweb_modules_icingadb_commandtransports_icinga2_username, value: almond-web}
+            - name: icingaweb_modules_icingadb_commandtransports_icinga2_password
+              valueFrom:
+                secretKeyRef: {name: icinga-web-credentials, key: web-api-password}
+            - {name: icingaweb_resources_icingaweb_type, value: db}
+            - {name: icingaweb_resources_icingaweb_db, value: mysql}
+            - {name: icingaweb_resources_icingaweb_host, value: icinga-database}
+            - {name: icingaweb_resources_icingaweb_dbname, value: icingaweb}
+            - {name: icingaweb_resources_icingaweb_username, value: icinga}
+            - name: icingaweb_resources_icingaweb_password
+              valueFrom:
+                secretKeyRef: {name: icinga-web-credentials, key: database-password}
+            - {name: icingaweb_resources_icingaweb_charset, value: utf8mb4}
+            - {name: icingaweb_resources_icingadb_type, value: db}
+            - {name: icingaweb_resources_icingadb_db, value: mysql}
+            - {name: icingaweb_resources_icingadb_host, value: icinga-database}
+            - {name: icingaweb_resources_icingadb_dbname, value: icingadb}
+            - {name: icingaweb_resources_icingadb_username, value: icinga}
+            - name: icingaweb_resources_icingadb_password
+              valueFrom:
+                secretKeyRef: {name: icinga-web-credentials, key: database-password}
+            - {name: icingaweb_resources_icingadb_charset, value: utf8mb4}
+          volumeMounts:
+            - {name: icingaweb-data, mountPath: /data}
+      volumes:
+        - name: almond-bootstrap
+          configMap:
+            name: almond-icinga-bootstrap
+        - name: almond-config
+          secret:
+            secretName: almond-icinga-config
+            defaultMode: 0400
+        - name: icingaweb-data
+          emptyDir: {}
