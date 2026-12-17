@@ -2,21 +2,17 @@
 set -euo pipefail
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+if [[ "${ALMOND_STAGE3_INTERNAL:-}" != 1 ]]; then
+  exec bash "$script_dir/switch_monitoring_k8s.sh" nagios
+fi
 demo_dir="$(cd -- "$script_dir/.." && pwd)"
 log_file="${TMPDIR:-/tmp}/almond-demo-nagios-port-forward.log"
+pid_file="${TMPDIR:-/tmp}/almond-demo-nagios-port-forward.pid"
 
 if ! kubectl get service howru-api -n howru-proxy >/dev/null 2>&1; then
   echo "HowRU API service not found in namespace howru-proxy. Run ./02_stage2_k8s.sh first." >&2
   exit 1
 fi
-
-ps -axo pid=,command= |
-  awk '$0 ~ /port-forward .*service\/nagios( |$)/ {print $1}' |
-  while read -r pid; do
-    if [[ "$pid" =~ ^[0-9]+$ ]]; then
-      kill "$pid"
-    fi
-  done
 
 docker buildx build --platform linux/amd64 --load -t nagios:local "$demo_dir/nagios"
 
@@ -43,6 +39,7 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
     exit 1
   fi
   if grep -q "Forwarding from 127.0.0.1" "$log_file"; then
+    printf '%s\n' "$port_forward_pid" > "$pid_file"
     echo "Nagios: http://localhost:8180"
     exit 0
   fi

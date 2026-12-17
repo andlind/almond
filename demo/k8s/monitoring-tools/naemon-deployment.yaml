@@ -1,0 +1,33 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: omd
+spec:
+  template:
+    spec:
+      nodeSelector:
+        kubernetes.io/arch: arm64
+      containers:
+        - name: omd
+          image: almond-naemon:local
+          imagePullPolicy: Never
+          command: ["/bin/bash", "/opt/almond/bootstrap/run-naemon.sh"]
+          readinessProbe:
+            tcpSocket: null
+            exec:
+              command: ["/bin/sh", "/opt/almond/bootstrap/naemon-ready.sh"]
+          volumeMounts:
+            - name: almond-bootstrap
+              mountPath: /opt/almond/bootstrap
+              readOnly: true
+            - name: almond-config
+              mountPath: /opt/almond/config
+              readOnly: true
+      volumes:
+        - name: almond-bootstrap
+          configMap:
+            name: almond-naemon-bootstrap
+        - name: almond-config
+          secret:
+            secretName: almond-naemon-config
+            defaultMode: 0400

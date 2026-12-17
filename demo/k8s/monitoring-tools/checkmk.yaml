@@ -1,0 +1,115 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: almond-integrations-checkmk
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: sites
+  namespace: almond-integrations-checkmk
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 3Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkmk
+  namespace: almond-integrations-checkmk
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: checkmk
+  template:
+    metadata:
+      labels:
+        app: checkmk
+    spec:
+      containers:
+        - name: checkmk
+          image: almond-checkmk:local
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: CMK_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: checkmk-credentials
+                  key: password
+          ports:
+            - name: web
+              containerPort: 5000
+          readinessProbe:
+            httpGet:
+              path: /cmk/
+              port: web
+            initialDelaySeconds: 30
+            periodSeconds: 15
+          volumeMounts:
+            - name: sites
+              mountPath: /omd/sites
+            - name: tmp
+              mountPath: /opt/omd/sites/cmk/tmp
+        - name: almond-integration
+          image: almond-checkmk:local
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "/opt/almond/bootstrap/run-checkmk-integration.sh"]
+          env:
+            - name: CMK_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: checkmk-credentials
+                  key: password
+            - name: CHECKMK_API_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: almond-checkmk-automation
+                  key: secret
+          readinessProbe:
+            exec:
+              command:
+                - /bin/bash
+                - -c
+                - 'test -s /run/almond-checkmk-integration.pid && test -s /run/almond-checkmk-proxy.pid && kill -0 "$(cat /run/almond-checkmk-integration.pid)" && kill -0 "$(cat /run/almond-checkmk-proxy.pid)"'
+            periodSeconds: 5
+          volumeMounts:
+            - name: sites
+              mountPath: /omd/sites
+            - name: almond-config
+              mountPath: /opt/almond/config
+              readOnly: true
+            - name: almond-bootstrap
+              mountPath: /opt/almond/bootstrap
+              readOnly: true
+      volumes:
+        - name: sites
+          persistentVolumeClaim:
+            claimName: sites
+        - name: tmp
+          emptyDir:
+            medium: Memory
+        - name: almond-config
+          secret:
+            secretName: almond-checkmk-config
+            defaultMode: 256
+        - name: almond-bootstrap
+          configMap:
+            name: almond-checkmk-bootstrap
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: checkmk
+  namespace: almond-integrations-checkmk
+spec:
+  selector:
+    app: checkmk
+  ports:
+    - name: web
+      port: 5000
+      targetPort: web

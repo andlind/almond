@@ -1,0 +1,241 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: almond-integrations-librenms
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: database
+  namespace: almond-integrations-librenms
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data
+  namespace: almond-integrations-librenms
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: database
+  namespace: almond-integrations-librenms
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: database
+  template:
+    metadata:
+      labels:
+        app: database
+    spec:
+      containers:
+        - name: database
+          image: mariadb:11.4
+          args: ["--innodb-file-per-table=1", "--lower-case-table-names=0", "--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci"]
+          env:
+            - name: MARIADB_DATABASE
+              value: librenms
+            - name: MARIADB_USER
+              value: librenms
+            - name: MARIADB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: database-credentials
+                  key: password
+            - name: MARIADB_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: database-credentials
+                  key: root-password
+          ports:
+            - containerPort: 3306
+          readinessProbe:
+            exec:
+              command: ["/usr/local/bin/healthcheck.sh", "--connect", "--innodb_initialized"]
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          volumeMounts:
+            - name: database
+              mountPath: /var/lib/mysql
+      volumes:
+        - name: database
+          persistentVolumeClaim:
+            claimName: database
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: database
+  namespace: almond-integrations-librenms
+spec:
+  selector:
+    app: database
+  ports:
+    - port: 3306
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: librenms
+  namespace: almond-integrations-librenms
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: librenms
+  template:
+    metadata:
+      labels:
+        app: librenms
+    spec:
+      initContainers:
+        - name: data-permissions
+          image: busybox:1.36
+          command: ["chown", "1000:1000", "/data"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      containers:
+        - name: redis
+          image: redis:7.2-alpine
+        - name: web
+          image: almond-librenms:local
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: DB_HOST
+              value: database
+            - name: DB_NAME
+              value: librenms
+            - name: DB_USER
+              value: librenms
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: database-credentials
+                  key: password
+            - name: DB_TIMEOUT
+              value: "180"
+            - name: REDIS_HOST
+              value: localhost
+            - name: CACHE_DRIVER
+              value: redis
+            - name: SESSION_DRIVER
+              value: redis
+          ports:
+            - name: web
+              containerPort: 8000
+          readinessProbe:
+            httpGet:
+              path: /
+              port: web
+            initialDelaySeconds: 30
+            periodSeconds: 15
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: almond-bootstrap
+              mountPath: /opt/almond/bootstrap
+              readOnly: true
+            - name: almond-admin
+              mountPath: /opt/almond/admin
+              readOnly: true
+        - name: dispatcher
+          image: almond-librenms:local
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: DB_HOST
+              value: database
+            - name: DB_NAME
+              value: librenms
+            - name: DB_USER
+              value: librenms
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: database-credentials
+                  key: password
+            - name: DB_TIMEOUT
+              value: "180"
+            - name: REDIS_HOST
+              value: localhost
+            - name: CACHE_DRIVER
+              value: redis
+            - name: SESSION_DRIVER
+              value: redis
+            - name: SIDECAR_DISPATCHER
+              value: "1"
+            - name: DISPATCHER_NODE_ID
+              value: dispatcher1
+          volumeMounts:
+            - name: data
+              mountPath: /data
+        - name: almond-integration
+          image: almond-librenms:local
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "/opt/almond/bootstrap/run-librenms-integration.sh"]
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+          env:
+            - name: LIBRENMS_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: almond-librenms-api
+                  key: token
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - 'test -s /tmp/almond-librenms-proxy.pid && test -s /tmp/almond-librenms-integration.pid && kill -0 "$(cat /tmp/almond-librenms-proxy.pid)" && kill -0 "$(cat /tmp/almond-librenms-integration.pid)"'
+            periodSeconds: 5
+          volumeMounts:
+            - name: almond-bootstrap
+              mountPath: /opt/almond/bootstrap
+              readOnly: true
+            - name: almond-config
+              mountPath: /opt/almond/config
+              readOnly: true
+      volumes:
+        - name: almond-admin
+          secret:
+            secretName: librenms-credentials
+            optional: true
+        - name: data
+          persistentVolumeClaim:
+            claimName: data
+        - name: almond-bootstrap
+          configMap:
+            name: almond-librenms-bootstrap
+        - name: almond-config
+          configMap:
+            name: almond-librenms-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: librenms
+  namespace: almond-integrations-librenms
+spec:
+  selector:
+    app: librenms
+  ports:
+    - name: web
+      port: 8000
+      targetPort: web
