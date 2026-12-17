@@ -127,6 +127,14 @@ fi
 kubectl delete pod "$cleanup_pod" --wait=true
 echo "Removed persisted Almond and Prometheus data."
 
+rm -f "$script_dir/monitoring-tools/private/htpasswd" \
+  "$script_dir/monitoring-tools/private/icinga/icinga-api-password" \
+  "$script_dir/monitoring-tools/private/checkmk/automation-secret" \
+  "$script_dir/monitoring-tools/private/zabbix/api-token" \
+  "$script_dir/monitoring-tools/private/librenms/api-token" \
+  "$script_dir/monitoring-tools/private/librenms/admin-password"
+echo "Removed generated credential files; kept private installation binaries, configuration and source backups."
+
 workload_images="$(kubectl get pods,deployments,statefulsets,daemonsets,jobs,cronjobs,replicasets,replicationcontrollers \
   --all-namespaces -o jsonpath='{range .items[*]}{.spec.containers[*].image}{"\n"}{.spec.initContainers[*].image}{"\n"}{.spec.ephemeralContainers[*].image}{"\n"}{.spec.template.spec.containers[*].image}{"\n"}{.spec.template.spec.initContainers[*].image}{"\n"}{.spec.template.spec.ephemeralContainers[*].image}{"\n"}{.spec.jobTemplate.spec.template.spec.containers[*].image}{"\n"}{.spec.jobTemplate.spec.template.spec.initContainers[*].image}{"\n"}{end}' |
   tr ' ' '\n' | sort -u)"
@@ -215,7 +223,11 @@ remove_image nagios:local
 remove_image almond-naemon:local
 remove_image almond-icinga:local
 remove_image almond-checkmk:local
+remove_image almond-zabbix:local
+remove_image almond-librenms:local
 remove_image checkmk/check-mk-raw:2.4.0-latest
+remove_image zabbix/zabbix-server-mysql:alpine-7.0-latest
+remove_image librenms/librenms:latest
 remove_image my-prometheus-k8s:local
 remove_image my-prometheus-k8s-base:local
 remove_image grafana-almond-k8s:local
@@ -245,6 +257,8 @@ remove_image grafana/grafana-oss:latest
 remove_image jasonrivers/nagios:latest
 remove_image prom/prometheus:latest
 remove_image ubuntu:24.04
+remove_image busybox:1.36
+
 
 if [[ -n "$retained_pvs" ]]; then
   echo "The following monitoring volumes use a non-Delete reclaim policy and require manual cleanup:" >&2

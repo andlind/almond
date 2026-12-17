@@ -3,6 +3,18 @@ set -euo pipefail
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 test_dir="$(mktemp -d "${TMPDIR:-/tmp}/almond-stop-test.XXXXXX")"
+source_dir="$script_dir"
+script_dir="$test_dir/demo"
+mkdir -p "$script_dir/monitoring-tools/private/"{icinga,checkmk,zabbix,librenms} "$script_dir/redpanda"
+cp "$source_dir/08_stop_k8s.sh" "$source_dir/switch_monitoring_k8s.sh" "$source_dir/07-stage7.yaml" "$script_dir/"
+for file in omd.yaml icinga-web.yaml icinga-web-patch.yaml checkmk.yaml zabbix.yaml librenms.yaml; do
+  cp "$source_dir/monitoring-tools/$file" "$script_dir/monitoring-tools/"
+done
+cp "$source_dir/redpanda/kubernetes.yaml" "$script_dir/redpanda/"
+for file in htpasswd icinga/icinga-api-password checkmk/automation-secret zabbix/api-token \
+  librenms/api-token librenms/admin-password almond-naemon-integration librenms/debug-build.tar; do
+  printf 'fixture\n' > "$script_dir/monitoring-tools/private/$file"
+done
 test_pids=()
 cleanup() {
   for pid in "${test_pids[@]}"; do
@@ -11,6 +23,8 @@ cleanup() {
   done
   rm -f "$test_dir/kubectl" "$test_dir/docker" "$test_dir/ps" "$test_dir/calls" "$test_dir/output" \
     "$test_dir/processes" "$test_dir/almond-demo-redpanda-port-forwards.pids"
+  find "$script_dir" -type f -delete
+  find "$script_dir" -depth -type d -exec rmdir {} \;
   rmdir "$test_dir"
 }
 trap cleanup EXIT
@@ -52,6 +66,9 @@ case " $* " in
   *" image ls --quiet --no-trunc librenms/librenms:latest "*) echo sha256:libre ;;
   *" image ls --quiet --no-trunc almond-icinga:local "*) echo sha256:almondicinga ;;
   *" image ls --quiet --no-trunc almond-checkmk:local "*) echo sha256:almondcheckmk ;;
+  *" image ls --quiet --no-trunc almond-zabbix:local "*) echo sha256:almondzabbix ;;
+  *" image ls --quiet --no-trunc almond-librenms:local "*) echo sha256:almondlibrenms ;;
+  *" image ls --quiet --no-trunc zabbix/zabbix-server-mysql:alpine-7.0-latest "*) echo sha256:zabbixserver ;;
   *" image ls --quiet --no-trunc icinga/icingadb:latest "*) echo sha256:icingadb ;;
   *" image ls --quiet --no-trunc icinga/icingaweb2:latest "*) echo sha256:icingaweb ;;
   *" image inspect --format "*" mariadb:11.4 "*) echo mariadb@sha256:beef ;;
@@ -122,6 +139,18 @@ grep -q 'wait --for=delete pv/pv-demo' "$TEST_LOG"
 grep -q 'docker image rm librenms/librenms:latest' "$TEST_LOG"
 grep -q 'docker image rm almond-icinga:local' "$TEST_LOG"
 grep -q 'docker image rm almond-checkmk:local' "$TEST_LOG"
+grep -q 'docker image rm almond-zabbix:local' "$TEST_LOG"
+grep -q 'docker image rm almond-librenms:local' "$TEST_LOG"
+grep -q 'docker image rm zabbix/zabbix-server-mysql:alpine-7.0-latest' "$TEST_LOG"
+for file in htpasswd icinga/icinga-api-password checkmk/automation-secret zabbix/api-token \
+  librenms/api-token librenms/admin-password; do
+  if [[ -e "$script_dir/monitoring-tools/private/$file" ]]; then
+    echo "Teardown left generated credentials: $file" >&2
+    exit 1
+  fi
+done
+test -s "$script_dir/monitoring-tools/private/almond-naemon-integration"
+test -s "$script_dir/monitoring-tools/private/librenms/debug-build.tar"
 grep -q 'docker image rm icinga/icingadb:latest' "$TEST_LOG"
 grep -q 'docker image rm icinga/icingaweb2:latest' "$TEST_LOG"
 if grep -Eq 'docker image rm (checkmk/check-mk-raw:2.4.0-latest|mariadb:11.4|zabbix/zabbix-web-nginx-mysql:alpine-7.0-latest)' "$TEST_LOG"; then

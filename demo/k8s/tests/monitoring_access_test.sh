@@ -19,4 +19,14 @@ grep -Fq 'http://localhost:8087/cmk/' <<< "$output"
 grep -Fq 'Username: cmkadmin' <<< "$output"
 grep -Fq 'get secret checkmk-credentials' <<< "$output"
 
+output="$(show_monitoring_access zabbix)"
+grep -Fq 'http://localhost:8086/' <<< "$output"
+grep -Fq 'Username: Admin' <<< "$output"
+grep -Fq 'get secret zabbix-credentials' <<< "$output"
+
+output="$(show_monitoring_access librenms)"
+grep -Fq 'http://localhost:8088/' <<< "$output"
+grep -Fq 'Username: almond-admin' <<< "$output"
+grep -Fq 'get secret librenms-credentials' <<< "$output"
+
 echo "Monitoring access tests passed."

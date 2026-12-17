@@ -5,7 +5,7 @@ dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "$dir/access-info.sh"
 namespace=almond-integrations-checkmk
 
-for file in almond-checkmk-integration check_howru integration.conf proxyurls.conf automation-secret; do
+for file in almond-checkmk-integration check_howru integration.conf proxyurls.conf; do
   if [[ ! -s "$dir/private/checkmk/$file" ]]; then
     echo "Missing private Checkmk file: $dir/private/checkmk/$file" >&2
     exit 1
@@ -15,21 +15,25 @@ docker buildx build --platform linux/amd64 --load \
   -f "$dir/checkmk.Dockerfile" -t almond-checkmk:local "$dir"
 
 kubectl create namespace "$namespace" --dry-run=client -o yaml | kubectl apply -f -
-if [[ -z "$(kubectl -n "$namespace" get secret checkmk-credentials --ignore-not-found -o name)" ]]; then
-  if [[ -n "$(kubectl -n "$namespace" get pvc sites --ignore-not-found -o name)" ]]; then
+credentials="$(kubectl -n "$namespace" get secret checkmk-credentials --ignore-not-found -o name)"
+if [[ -z "$credentials" ]]; then
+  site="$(kubectl -n "$namespace" get pvc sites --ignore-not-found -o name)"
+  if [[ -n "$site" ]]; then
     echo "Checkmk site data exists but its administrator Secret is missing; refusing to replace the password." >&2
     exit 1
   fi
   openssl rand -hex 24 | tr -d '\n' |
     kubectl -n "$namespace" create secret generic checkmk-credentials --from-file=password=/dev/stdin
 fi
-if [[ -z "$(kubectl -n "$namespace" get secret almond-checkmk-automation --ignore-not-found -o name)" ]]; then
-  kubectl -n "$namespace" create secret generic almond-checkmk-automation \
-    --from-file=secret="$dir/private/checkmk/automation-secret"
-elif ! kubectl -n "$namespace" get secret almond-checkmk-automation \
-  -o jsonpath='{.data.secret}' | base64 -d | cmp -s - "$dir/private/checkmk/automation-secret"; then
-  echo "Existing Checkmk automation credentials differ from the private bundle." >&2
-  exit 1
+credentials="$(kubectl -n "$namespace" get secret almond-checkmk-automation --ignore-not-found -o name)"
+if [[ -z "$credentials" ]]; then
+  site="$(kubectl -n "$namespace" get pvc sites --ignore-not-found -o name)"
+  if [[ -n "$site" ]]; then
+    echo "Checkmk site data exists but its automation Secret is missing; restore it before starting." >&2
+    exit 1
+  fi
+  openssl rand -hex 32 | tr -d '\n' |
+    kubectl -n "$namespace" create secret generic almond-checkmk-automation --from-file=secret=/dev/stdin
 fi
 
 kubectl -n "$namespace" create configmap almond-checkmk-bootstrap \

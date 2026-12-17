@@ -86,15 +86,14 @@
     the selected tool. Stage 4 Prometheus continues scraping HowRU, and Grafana remains available.
     The switcher does not impose a Kubernetes NetworkPolicy on other workloads.
   - All integrations should connect to http://howru-api.howru-proxy.svc.cluster.local:80, not localhost.
-    Nagios, Naemon, Icinga and Checkmk start their integrations automatically. Install integrations for Zabbix
-    and LibreNMS yourself.
+    Nagios, Naemon, Icinga, Checkmk, Zabbix and LibreNMS start their integrations automatically.
     Naemon requires the following local, Git-ignored files in monitoring-tools/private/:
       almond-naemon-integration  check_howru  libjsoncpp.so.26
-      integration.conf  proxyurls.conf  htpasswd
+      integration.conf  proxyurls.conf
     The first three are the ARM64 binaries and their runtime library; these files must be copied separately
     to another computer. The configuration must point to the HowRU service and the OMD paths used by this demo.
-    The htpasswd file contains the omdadmin password hash. To create or change it, use an htpasswd tool,
-    for example: htpasswd -c monitoring-tools/private/htpasswd omdadmin
+    A fresh installation generates the omdadmin password and hash in the naemon-credentials Secret.
+    Legacy sites keep using their private htpasswd file until full teardown.
     The demo builds a local image containing the binaries, and mounts the configuration and password hash
     as a Kubernetes Secret. Treat the private directory, the local image and the Secret as confidential.
     Docker build cache can also retain binary layers after the demo image is removed.
@@ -103,20 +102,22 @@
     compatibility symlink at /opt/almond/integration/naemon/scripts/restart_nagios_process.sh.
     The integration starts with OMD and a failed integration restarts the pod.
     Icinga requires these local, Git-ignored files in monitoring-tools/private/icinga/:
-      almond-icinga-integration  check_howru  integration.conf  proxyurls.conf  icinga-api-password
+      almond-icinga-integration  check_howru  integration.conf  proxyurls.conf
     Copy them separately to another computer; the binaries target ARM64. The demo builds a local image,
     mounts the private configuration as a Kubernetes Secret, and restores the plugin when the pod starts.
     Icinga Web 2 runs alongside the core, with Icinga DB, Redis and MariaDB in the Icinga namespace.
     Its API stays bound to localhost. The integration uses that API to deploy and activate configuration;
     it does not call a reload script. For manual reloads, the wrapper is installed at
     /omd/sites/demo/local/bin/almond-icinga-reload.sh.
-    The private Icinga backup and Docker build cache can contain source, binaries or credentials; protect
-    them and transfer them separately. Full demo teardown does not remove these local private files or cache.
+    All Icinga credentials are generated in Kubernetes Secrets on fresh installation.
+    The private Icinga backup and Docker build cache can contain source, binaries or historical credentials;
+    protect them and transfer installation files separately.
     Icinga host checks currently ping the Icinga container's 127.0.0.1, not the monitored hosts.
     Checkmk requires these local, Git-ignored files in monitoring-tools/private/checkmk/:
-      almond-checkmk-integration  check_howru  integration.conf  proxyurls.conf  automation-secret
+      almond-checkmk-integration  check_howru  integration.conf  proxyurls.conf
     The binaries are linux/amd64, so an ARM64 node needs amd64 emulation. Copy the private bundle separately
-    to another computer and protect its configuration and automation secret. The image contains the binaries;
+    to another computer and protect its configuration. Administrator and automation credentials are generated
+    on fresh installation and retained in Kubernetes Secrets when switching tools. The image contains the binaries;
     the configuration and credentials are mounted as Kubernetes Secrets. The compiled check_howru is installed
     on the site volume as local/lib/nagios/plugins/check_howru.py, as required by the integration.
     A sidecar starts the integration and a TLS-verified API proxy bound to localhost. A fresh site gets a
@@ -124,31 +125,62 @@
     pending changes. The integration configuration must use https://localhost:5444/cmk/check_mk/api/1.0 and
     checkmkApiCa = /omd/sites/cmk/etc/almond-api/localhost.crt. Checkmk host checks use 127.0.0.1, not the
     monitored hosts.
+    Zabbix requires these Git-ignored files in monitoring-tools/private/zabbix/:
+      almond-zabbix-integration  check_howru  almond_howru.sh
+    The binaries are linux/arm64. The image contains the binaries and wrapper; the API token is mounted as
+    a Kubernetes Secret. Protect the private directory, image and build cache. The integration connects to
+    HowRU and uses a TLS-verified localhost proxy to the Zabbix API. It owns the "Almond demo integration"
+    host group and may delete hosts in that group; do not put unrelated hosts there.
+    Startup automatically initializes a fresh database, replaces the vendor's default Admin password with
+    a generated one, and creates the integration API token. Credentials are stored only in Kubernetes Secrets,
+    not in the image or private installation bundle. Existing databases and tokens survive tool switching.
+    A database missing its credentials is not silently reset; restore the missing Secrets before starting.
+    LibreNMS requires these Git-ignored files in monitoring-tools/private/librenms/:
+      almond-librenms-integration  check_howru  libjsoncpp.so.26
+    The binaries and library target linux/arm64. The local image includes them and installs the plugin in
+    both the web and dispatcher containers. The API token is mounted as a Kubernetes Secret and the sidecar
+    uses a TLS-verified localhost proxy. The token currently belongs to the almond-admin account.
+    Protect the private directory, image, Kubernetes Secrets and build cache. The integration may delete
+    devices marked "Managed by Almond integration"; do not add that marker to unrelated devices.
+    Device ping status refers to 127.0.0.1, not the monitored hosts; service checks query HowRU.
+    The LibreNMS service parser converts binary-byte metrics for RRD; invalid metric values are logged and
+    recorded as unknown. The initial administrator password is in the librenms-credentials Secret; if
+    changed in LibreNMS, the Secret still contains the original password.
+    Startup initializes a fresh database, creates almond-admin with a generated password, and generates its
+    API token automatically. No manual account creation or private password/token file is needed.
+    Both API-based tools accept --check for a read-only startup preflight. The legacy --initialize option
+    now performs the same automatic setup as normal startup.
   - Nagios automatically forwards http://localhost:8180, Icinga automatically forwards
     http://localhost:8089/ (user omdadmin), and Naemon automatically forwards
-    https://localhost:8443/demo/thruk/ (omdadmin; use the password set in the private htpasswd file).
-    Checkmk automatically forwards http://localhost:8087/cmk/ (user cmkadmin).
+    https://localhost:8443/demo/thruk/ (omdadmin).
+    Checkmk automatically forwards http://localhost:8087/cmk/ (user cmkadmin), and Zabbix forwards
+    http://localhost:8086/ (user Admin). LibreNMS forwards http://localhost:8088/ (user almond-admin).
     The Naemon certificate is self-signed. Managed forwards reconnect if their pod is replaced.
     Switching tools or stopping the demo stops them; separately started forwards must be stopped manually.
     Icinga Web's generated password is stored in its namespace's Kubernetes Secret:
       kubectl -n almond-integrations-icinga get secret icinga-web-credentials -o jsonpath='{.data.web-password}' | base64 -d; echo
-    The startup and switching scripts print these URLs, usernames and password instructions. Naemon's password cannot
-    be recovered from its hash; change it with htpasswd if it has been forgotten.
-    For the other tools, run the relevant command in
-    a separate terminal and leave it running:
-      Zabbix:   kubectl -n almond-integrations-zabbix port-forward svc/zabbix 8086:8080
-      LibreNMS: kubectl -n almond-integrations-librenms port-forward svc/librenms 8088:8000
+    The startup and switching scripts print these URLs, usernames and commands to retrieve initial passwords.
+    Fresh Naemon and Zabbix passwords can be retrieved with:
+      kubectl -n almond-integrations-naemon get secret naemon-credentials -o jsonpath='{.data.password}' | base64 -d; echo
+      kubectl -n almond-integrations-zabbix get secret zabbix-credentials -o jsonpath='{.data.password}' | base64 -d; echo
     Stop a manual port-forward with Ctrl+C before starting another on the same local port.
-    Open http://localhost:8086/ for Zabbix or http://localhost:8088/ for LibreNMS.
     Naemon uses OMD Labs with the Thruk UI.
     Checkmk's cmkadmin password is generated in a Kubernetes Secret:
       kubectl -n almond-integrations-checkmk get secret checkmk-credentials -o jsonpath='{.data.password}' | base64 -d; echo
-    Zabbix starts with its vendor's default Admin / zabbix credentials; change that password immediately.
-    LibreNMS prompts you to create an administrator on first access. These installations are local demos, not production
-    configurations; keep port-forwards bound to localhost.
+    Legacy Zabbix installations without a zabbix-credentials Secret keep their existing administrator password.
+    The initial LibreNMS administrator password is stored in its namespace's Kubernetes Secret:
+      kubectl -n almond-integrations-librenms get secret librenms-credentials -o jsonpath='{.data.password}' | base64 -d; echo
+    These installations are local demos, not production configurations; keep port-forwards bound to localhost.
   - Tool databases and site data use PVCs and survive switching or switch_monitoring_k8s.sh stop, but full
-    ./08_stop_k8s.sh teardown deletes the namespaces, PVCs and data, but leaves the Git-ignored private files.
-    Back up integrations and configuration first.
+    ./08_stop_k8s.sh teardown deletes demo namespaces, PVCs, data, Kubernetes Secrets, managed forwards and
+    unused demo images, including monitoring base images. It also removes the old loose credential files:
+      private/htpasswd, private/icinga/icinga-api-password, private/checkmk/automation-secret,
+      private/zabbix/api-token, private/librenms/api-token and private/librenms/admin-password
+    (all relative to monitoring-tools/). Private installation binaries, configuration and source backups
+    are kept so startup can rebuild the images. Startup generates new accounts and tokens after teardown.
+    Shared images still used by other workloads/containers and global Docker build cache are not pruned.
+    Private archives may contain historical credentials; protect them even after teardown.
+    Non-Delete PV policies are reported for manual cleanup. Back up any data you want to keep first.
     Changes inside a container outside its persistent volumes are lost when its pod is replaced;
     package integrations accordingly. Running multiple tools manually bypasses the switcher's one-at-a-time behavior.
 

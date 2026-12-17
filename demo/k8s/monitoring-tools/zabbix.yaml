@@ -95,8 +95,11 @@ spec:
     spec:
       containers:
         - name: server
-          image: zabbix/zabbix-server-mysql:alpine-7.0-latest
+          image: almond-zabbix:local
+          imagePullPolicy: IfNotPresent
           env:
+            - name: ZBX_TIMEOUT
+              value: "30"
             - name: DB_SERVER_HOST
               value: database
             - name: MYSQL_DATABASE
@@ -116,6 +119,37 @@ spec:
               port: zabbix
             initialDelaySeconds: 10
             periodSeconds: 10
+          volumeMounts:
+            - name: almond-bootstrap
+              mountPath: /opt/almond/bootstrap
+              readOnly: true
+            - name: almond-admin
+              mountPath: /opt/almond/admin
+              readOnly: true
+        - name: almond-integration
+          image: almond-zabbix:local
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "/opt/almond/bootstrap/run-zabbix-integration.sh"]
+          env:
+            - name: ZABBIX_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: almond-zabbix-api
+                  key: token
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - 'test -s /tmp/almond-zabbix-proxy.pid && test -s /tmp/almond-zabbix-integration.pid && kill -0 "$(cat /tmp/almond-zabbix-proxy.pid)" && kill -0 "$(cat /tmp/almond-zabbix-integration.pid)"'
+            periodSeconds: 5
+          volumeMounts:
+            - name: almond-bootstrap
+              mountPath: /opt/almond/bootstrap
+              readOnly: true
+            - name: almond-config
+              mountPath: /opt/almond/config
+              readOnly: true
         - name: web
           image: zabbix/zabbix-web-nginx-mysql:alpine-7.0-latest
           env:
@@ -141,6 +175,17 @@ spec:
               port: web
             initialDelaySeconds: 10
             periodSeconds: 10
+      volumes:
+        - name: almond-admin
+          secret:
+            secretName: zabbix-credentials
+            optional: true
+        - name: almond-bootstrap
+          configMap:
+            name: almond-zabbix-bootstrap
+        - name: almond-config
+          configMap:
+            name: almond-zabbix-config
 ---
 apiVersion: v1
 kind: Service

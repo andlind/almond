@@ -17,26 +17,30 @@ fi
 
 if [[ "$tool" != stop ]]; then
   if [[ "$tool" == naemon ]]; then
-    for file in almond-naemon-integration check_howru libjsoncpp.so.26 integration.conf proxyurls.conf htpasswd; do
+    for file in almond-naemon-integration check_howru libjsoncpp.so.26 integration.conf proxyurls.conf; do
       if [[ ! -s "$script_dir/monitoring-tools/private/$file" ]]; then
         echo "Missing private Naemon file: $script_dir/monitoring-tools/private/$file" >&2
         exit 1
       fi
     done
   elif [[ "$tool" == icinga ]]; then
-    for file in almond-icinga-integration check_howru integration.conf proxyurls.conf icinga-api-password; do
+    for file in almond-icinga-integration check_howru integration.conf proxyurls.conf; do
       if [[ ! -s "$script_dir/monitoring-tools/private/icinga/$file" ]]; then
         echo "Missing private Icinga file: $script_dir/monitoring-tools/private/icinga/$file" >&2
         exit 1
       fi
     done
   elif [[ "$tool" == checkmk ]]; then
-    for file in almond-checkmk-integration check_howru integration.conf proxyurls.conf automation-secret; do
+    for file in almond-checkmk-integration check_howru integration.conf proxyurls.conf; do
       if [[ ! -s "$script_dir/monitoring-tools/private/checkmk/$file" ]]; then
         echo "Missing private Checkmk file: $script_dir/monitoring-tools/private/checkmk/$file" >&2
         exit 1
       fi
     done
+  elif [[ "$tool" == zabbix ]]; then
+    bash "$script_dir/monitoring-tools/start-zabbix.sh" --check
+  elif [[ "$tool" == librenms ]]; then
+    bash "$script_dir/monitoring-tools/start-librenms.sh" --check
   fi
   if [[ -z "$(kubectl -n howru-proxy get service howru-api --ignore-not-found -o name)" ]]; then
     echo "HowRU API not found. Run 02_stage2_k8s.sh first." >&2
@@ -112,6 +116,32 @@ if [[ -f "$pid_file" ]]; then
   rm -f "$pid_file"
 fi
 rm -f "${TMPDIR:-/tmp}/almond-demo-checkmk-port-forward.log"
+
+pid_file="${TMPDIR:-/tmp}/almond-demo-zabbix-port-forward.pid"
+if [[ -f "$pid_file" ]]; then
+  read -r pid < "$pid_file"
+  if [[ "$pid" =~ ^[0-9]+$ ]]; then
+    command_line="$(ps -p "$pid" -o args= || true)"
+    if [[ "$command_line" == *bash*"${script_dir}/monitoring-tools/zabbix-port-forward.sh"* ]]; then
+      kill "$pid"
+    fi
+  fi
+  rm -f "$pid_file"
+fi
+rm -f "${TMPDIR:-/tmp}/almond-demo-zabbix-port-forward.log"
+
+pid_file="${TMPDIR:-/tmp}/almond-demo-librenms-port-forward.pid"
+if [[ -f "$pid_file" ]]; then
+  read -r pid < "$pid_file"
+  if [[ "$pid" =~ ^[0-9]+$ ]]; then
+    command_line="$(ps -p "$pid" -o args= || true)"
+    if [[ "$command_line" == *bash*"${script_dir}/monitoring-tools/librenms-port-forward.sh"* ]]; then
+      kill "$pid"
+    fi
+  fi
+  rm -f "$pid_file"
+fi
+rm -f "${TMPDIR:-/tmp}/almond-demo-librenms-port-forward.log"
 
 stop_deployments nagios nagios
 stop_deployments almond-integrations-icinga omd icingadb icinga-redis icinga-database

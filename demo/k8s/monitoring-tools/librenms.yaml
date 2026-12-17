@@ -115,7 +115,8 @@ spec:
         - name: redis
           image: redis:7.2-alpine
         - name: web
-          image: librenms/librenms:latest
+          image: almond-librenms:local
+          imagePullPolicy: IfNotPresent
           env:
             - name: DB_HOST
               value: database
@@ -148,8 +149,15 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
+            - name: almond-bootstrap
+              mountPath: /opt/almond/bootstrap
+              readOnly: true
+            - name: almond-admin
+              mountPath: /opt/almond/admin
+              readOnly: true
         - name: dispatcher
-          image: librenms/librenms:latest
+          image: almond-librenms:local
+          imagePullPolicy: IfNotPresent
           env:
             - name: DB_HOST
               value: database
@@ -177,10 +185,47 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
+        - name: almond-integration
+          image: almond-librenms:local
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "/opt/almond/bootstrap/run-librenms-integration.sh"]
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+          env:
+            - name: LIBRENMS_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: almond-librenms-api
+                  key: token
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - 'test -s /tmp/almond-librenms-proxy.pid && test -s /tmp/almond-librenms-integration.pid && kill -0 "$(cat /tmp/almond-librenms-proxy.pid)" && kill -0 "$(cat /tmp/almond-librenms-integration.pid)"'
+            periodSeconds: 5
+          volumeMounts:
+            - name: almond-bootstrap
+              mountPath: /opt/almond/bootstrap
+              readOnly: true
+            - name: almond-config
+              mountPath: /opt/almond/config
+              readOnly: true
       volumes:
+        - name: almond-admin
+          secret:
+            secretName: librenms-credentials
+            optional: true
         - name: data
           persistentVolumeClaim:
             claimName: data
+        - name: almond-bootstrap
+          configMap:
+            name: almond-librenms-bootstrap
+        - name: almond-config
+          configMap:
+            name: almond-librenms-config
 ---
 apiVersion: v1
 kind: Service
