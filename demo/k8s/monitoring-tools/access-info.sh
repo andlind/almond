@@ -20,10 +20,16 @@ show_monitoring_access() {
       echo "Password: kubectl -n almond-integrations-checkmk get secret checkmk-credentials -o jsonpath='{.data.password}' | base64 -d; echo"
       ;;
     zabbix)
+      local credentials
+      credentials="$(kubectl -n almond-integrations-zabbix get secret zabbix-credentials --ignore-not-found -o name)" || return
       echo "Zabbix: http://localhost:8086/"
       echo "Username: Admin"
-      echo "Password: kubectl -n almond-integrations-zabbix get secret zabbix-credentials -o jsonpath='{.data.password}' | base64 -d; echo"
-      echo "Legacy installations without that Secret keep their existing administrator password."
+      if [[ -n "$credentials" ]]; then
+        echo "Password: kubectl -n almond-integrations-zabbix get secret zabbix-credentials -o jsonpath='{.data.password}' | base64 -d; echo"
+      else
+        echo "Password: use your existing administrator password (the original demo default is zabbix, unless changed)."
+        echo "This legacy installation has no zabbix-credentials Secret; startup has not changed its password."
+      fi
       ;;
     librenms)
       echo "LibreNMS: http://localhost:8088/"

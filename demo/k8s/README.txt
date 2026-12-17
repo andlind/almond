@@ -168,6 +168,8 @@
     Checkmk's cmkadmin password is generated in a Kubernetes Secret:
       kubectl -n almond-integrations-checkmk get secret checkmk-credentials -o jsonpath='{.data.password}' | base64 -d; echo
     Legacy Zabbix installations without a zabbix-credentials Secret keep their existing administrator password.
+    Startup detects this and prints legacy login guidance instead of a command for a missing Secret.
+    The original demo password is zabbix, unless it has been changed.
     The initial LibreNMS administrator password is stored in its namespace's Kubernetes Secret:
       kubectl -n almond-integrations-librenms get secret librenms-credentials -o jsonpath='{.data.password}' | base64 -d; echo
     These installations are local demos, not production configurations; keep port-forwards bound to localhost.
