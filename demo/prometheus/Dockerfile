@@ -63,6 +63,7 @@ RUN chmod +x /start.sh
 RUN chown -R nobody:nogroup /etc/prometheus
 RUN chown -R nobody:nogroup /opt/almond/
 RUN chown -R nobody:nogroup /var/log/almond
+RUN usermod -a -G almond nobody
 
 USER nobody
 #WORKDIR /prometheus
